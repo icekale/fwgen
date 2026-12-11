@@ -120,7 +120,7 @@ export class Workspaces {
       throw new Error(
         `The build sandbox does not work on this host: ${failure}\n` +
           'Builds run inside bubblewrap (version 0.11 or newer) and need unprivileged user namespaces and overlay mounts. ' +
-          'In Docker, the container must be allowed to create them: see the README. ' +
+          'In Docker, the container must be allowed to create them: see docs/deploy.md. ' +
           'To run builds without isolation, set FWGEN_SANDBOX=off.',
       );
     }
