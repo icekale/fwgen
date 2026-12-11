@@ -9,7 +9,7 @@ services:
     env_file: .env
     # Reachable only from this host: put a TLS reverse proxy (Caddy, nginx) in front of it.
     ports:
-      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:${FWGEN_HOST_PORT:-8787}:8787"
     volumes:
       - fwgen-data:/data
       # Optional files the server reads: the sources file (FWGEN_SOURCES_FILE=/config/sources.json)
@@ -28,7 +28,7 @@ services:
       - ALL
     # A build must not be able to take the whole machine down.
     pids_limit: 4096
-    mem_limit: 6g
+    mem_limit: ${FWGEN_MEM_LIMIT:-6g}
 
 volumes:
   fwgen-data:
