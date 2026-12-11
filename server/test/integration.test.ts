@@ -597,6 +597,25 @@ describe('fwgen limits', { skip }, () => {
     }
   });
 
+  test('a build that the disk has no room for is refused, with the reason', async () => {
+    const fx = makeFixture();
+    // More than any test machine has free: every build is "too big" for this server.
+    const app = makeApp(fx, { FWGEN_MIN_FREE_MB: '90000000' });
+    await app.init();
+    try {
+      const plain = await build(app, {});
+      assert.equal(plain.status, 500);
+      assert.match(plain.body.detail, /low on disk space/);
+      const large = await build(app, { rootfs_size_mb: 1024 });
+      assert.equal(large.status, 500);
+      assert.match(large.body.detail, /root partition of this size/);
+      assert.equal((await call(app, 'GET', '/healthz')).status, 200);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
   test('builds can require a token', async () => {
     const fx = makeFixture();
     const app = makeApp(fx, { FWGEN_TOKEN_REQUIRED: 'true' });

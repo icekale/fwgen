@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.ts';
 import { HttpError } from '../src/errors.ts';
 import { applyImageOptions, packageError, parseManifest, resolvePackages } from '../src/imagebuild.ts';
 import { writeInside } from '../src/jobs.ts';
+import { CLEAN_PATH, run } from '../src/run.ts';
 import { BuildQuota, FailureLimiter, clientId } from '../src/ratelimit.ts';
 import { parseBuildRequest, requestHash } from '../src/request.ts';
 import {
@@ -190,6 +191,24 @@ test('clientId groups IPv6 by /64 and unwraps mapped IPv4', () => {
   assert.equal(clientId('2001:db8:1:2::1', 3), '2001:db8:1::/48');
   assert.notEqual(clientId('2001:db8:1:2::1', 3), clientId('2001:db8:2:2::1', 3));
   assert.equal(clientId('203.0.113.7', 3), '203.0.113.7');
+});
+
+test('run stops a command, and what it started, when asked to', async () => {
+  const stop = new AbortController();
+  const started = Date.now();
+  setTimeout(() => stop.abort(), 100);
+  const result = await run('sh', ['-c', 'sleep 30 & sleep 30'], {
+    cwd: '/',
+    env: { PATH: CLEAN_PATH },
+    timeoutMs: 20_000,
+    signal: stop.signal,
+  });
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(result.code, null);
+  assert.equal(result.timedOut, false);
+  // Already aborted before it starts: it does not get to run.
+  const never = await run('sh', ['-c', 'sleep 30'], { cwd: '/', env: { PATH: CLEAN_PATH }, timeoutMs: 20_000, signal: stop.signal });
+  assert.equal(never.code, null);
 });
 
 test('writeInside never writes through a link', async () => {

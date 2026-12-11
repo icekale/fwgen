@@ -88,7 +88,7 @@ cmd_prepare() {
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
     sudo apt-get update -qq
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      bzip2 cpio curl diffutils file findutils g++ gawk gcc gettext git gzip jq libc6-dev \
+      bzip2 cpio curl diffutils file findutils g++ gawk gcc genisoimage gettext git gzip jq libc6-dev \
       libncurses-dev libssl-dev make openssl patch perl python3 python3-setuptools qemu-utils \
       rsync tar unzip util-linux wget xsltproc xz-utils zlib1g-dev zstd > /dev/null
   fi

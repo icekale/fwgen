@@ -323,7 +323,8 @@ describe('form view', () => {
     build.build.submitError = { status: 529, detail: 'full' };
     expect(await render()).toContain('构建队列已满');
     build.build.submitError = { status: 400, detail: 'Unsupported profile: foo' };
-    expect(await render()).toContain('Unsupported profile: foo');
+    // 服务器给的原因是英文的固定句子，页面换成界面语言。
+    expect(await render()).toContain('不支持的机型：foo');
     build.build.submitError = { status: 0, detail: 'Failed to fetch' };
     expect(await render()).toContain('网络错误：Failed to fetch');
   });
@@ -405,7 +406,7 @@ describe('build views', () => {
     build.build.response = { status: 500, detail: 'Impossible package selection: foo', stderr: 'ERROR: unable to select packages' };
     let html = await render();
     expect(html).toContain('构建失败');
-    expect(html).toContain('Impossible package selection: foo');
+    expect(html).toContain('软件包的选择无法满足：foo');
     expect(html).toContain('ERROR: unable to select packages');
     expect(html).toContain('返回定制');
     expect(html).not.toContain('重新构建');

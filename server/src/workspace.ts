@@ -19,7 +19,7 @@ export interface Workspace {
   outPath: string;
   filesPath: string;
   /** Runs a command in the ImageBuilder directory. */
-  run(command: string[], opts: Pick<RunOptions, 'timeoutMs' | 'onStdout' | 'onStderr'>): Promise<RunResult>;
+  run(command: string[], opts: Pick<RunOptions, 'timeoutMs' | 'onStdout' | 'onStderr' | 'signal'>): Promise<RunResult>;
   base: string;
   /** Where the build finds the shared package cache, and which cache that is. */
   cachePath: string;

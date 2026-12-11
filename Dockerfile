@@ -30,11 +30,12 @@ RUN curl -fsSL -o bwrap.tar.xz \
  && ninja -C _build
 
 # ImageBuilder ships prebuilt host tools, so the runtime needs a recent glibc
-# plus the usual OpenWrt build prerequisites.
+# plus the usual OpenWrt build prerequisites. genisoimage is the mkisofs that the
+# x86 ISO images are made with; ImageBuilder does not bring its own.
 FROM ubuntu:24.04
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      bzip2 ca-certificates cpio curl diffutils file findutils g++ gawk gcc gettext git gzip \
+      bzip2 ca-certificates cpio curl diffutils file findutils g++ gawk gcc genisoimage gettext git gzip \
       libc6-dev libcap2 libncurses-dev libssl-dev make openssl patch perl python3 python3-setuptools \
       qemu-utils rsync tar unzip util-linux wget xsltproc xz-utils zlib1g-dev zstd \
  && rm -rf /var/lib/apt/lists/* \

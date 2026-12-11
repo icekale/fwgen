@@ -87,6 +87,8 @@ export interface Config {
   failureTtlMinutes: number;
   maxStoreGb: number;
   maxImagebuilders: number;
+  /** Megabytes that must stay free on the data disk: no build starts below it, and one that takes the disk below half of it is stopped. */
+  minFreeMb: number;
 }
 
 function str(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
@@ -319,5 +321,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     failureTtlMinutes: int(env, 'FWGEN_FAILURE_TTL_MINUTES', 30, 1, 24 * 60),
     maxStoreGb: int(env, 'FWGEN_MAX_STORE_GB', 20, 1, 100000),
     maxImagebuilders: int(env, 'FWGEN_MAX_IMAGEBUILDERS', 8, 1, 1000),
+    minFreeMb: int(env, 'FWGEN_MIN_FREE_MB', 2048, 256, 100_000_000),
   };
 }

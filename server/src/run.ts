@@ -9,6 +9,8 @@ export interface RunOptions {
   onStderr?: (chunk: Buffer) => void;
   /** A file the command receives, opened for reading, as file descriptor 3. */
   fd3?: string;
+  /** Kills the command, with everything it started, when aborted. */
+  signal?: AbortSignal;
 }
 
 export interface RunResult {
@@ -68,6 +70,9 @@ export function run(command: string, args: string[], opts: RunOptions): Promise<
       killGroup();
     }, Math.max(1, opts.timeoutMs));
 
+    opts.signal?.addEventListener('abort', killGroup, { once: true });
+    if (opts.signal?.aborted) killGroup();
+
     child.stdout?.on('data', (chunk: Buffer) => opts.onStdout?.(chunk));
     child.stderr?.on('data', (chunk: Buffer) => opts.onStderr?.(chunk));
     child.on('error', (err) => {
@@ -76,6 +81,7 @@ export function run(command: string, args: string[], opts: RunOptions): Promise<
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', killGroup);
       if (pid !== undefined) children.delete(pid);
       // Reap anything the command left running in its group.
       killGroup();

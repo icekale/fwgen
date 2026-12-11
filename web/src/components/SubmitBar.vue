@@ -4,6 +4,7 @@ import { build, submitBuild } from '../build';
 import { captchaStatus } from '../captcha';
 import { t } from '../i18n';
 import { goTab, nextTab, tabOfBlocker } from '../nav';
+import { explainServer } from '../servermsg';
 import { blockers, buildRequest, canSubmit, captchaConfig, requestPackages } from '../state';
 import CaptchaBox from './CaptchaBox.vue';
 
@@ -35,16 +36,18 @@ const errorText = computed(() => {
   const error = build.submitError;
   if (!error) return '';
   if (error.captcha) return t('build.errorCaptcha');
+  // 自建后端的原因是英文的固定句子，换成界面语言。
+  const detail = build.kind === 'self' ? explainServer(error.detail) : error.detail;
   switch (error.status) {
     case 0:
       return t('build.errorNetwork', { detail: error.detail });
     case 400:
     case 422:
-      return error.detail;
+      return detail;
     case 401:
       return t('build.error401');
     case 403:
-      return t('build.error403', { detail: error.detail });
+      return t('build.error403', { detail });
     case 429:
       return error.retryAfter
         ? t('build.error429', { seconds: Math.ceil(error.retryAfter) })
@@ -52,7 +55,7 @@ const errorText = computed(() => {
     case 529:
       return t('build.error529');
     default:
-      return t('build.errorHttp', { status: error.status, detail: error.detail });
+      return t('build.errorHttp', { status: error.status, detail });
   }
 });
 

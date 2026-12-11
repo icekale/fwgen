@@ -53,6 +53,8 @@ export class ImagebuilderCache {
   private root: string;
   private fetchImpl: typeof fetch;
   private preparing = new Map<string, Promise<void>>();
+  /** ImageBuilders being deleted right now, by key. */
+  private removing = new Map<string, Promise<void>>();
   private leases = new Map<string, number>();
   /** Called with the key of every ImageBuilder that is deleted. */
   onEvict: (key: string) => Promise<void> = async () => {};
@@ -101,6 +103,7 @@ export class ImagebuilderCache {
     };
 
     try {
+      await this.removing.get(key)?.catch(() => {});
       if (!(await this.ready(marker))) {
         let task = this.preparing.get(key);
         if (!task) {
@@ -245,8 +248,13 @@ export class ImagebuilderCache {
       return;
     }
     const remove = async (key: string, dir: string) => {
-      if (this.leases.has(key) || this.preparing.has(key)) return;
-      await rm(dir, { recursive: true, force: true });
+      if (this.leases.has(key) || this.preparing.has(key) || this.removing.has(key)) return;
+      // Recorded before the first await: a build that asks for this ImageBuilder while it
+      // is being deleted waits for the deletion and then fetches it again, instead of
+      // starting on a directory that is half gone.
+      const task = rm(dir, { recursive: true, force: true }).finally(() => this.removing.delete(key));
+      this.removing.set(key, task);
+      await task;
       await this.onEvict(key);
     };
     for (const version of versions) {

@@ -84,7 +84,15 @@ const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const MAX_CAPTURE_BYTES = 1024 * 1024;
 const RESPONSE_LOG_BYTES = 256 * 1024;
 const LOG_CHUNK_BYTES = 64 * 1024;
-const MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024;
+const MB = 1024 * 1024;
+/**
+ * Disk a build with a custom root partition can need while it runs, per megabyte of
+ * that partition: the unpacked images of every filesystem and boot method exist side
+ * by side before they are compressed. Measured at 2.6 for the largest request the
+ * defaults allow (x86, 2048 MB, both filesystems, both boot methods, every format).
+ */
+const DISK_PER_ROOTFS_MB = 3;
+const DISK_CHECK_INTERVAL_MS = 3000;
 
 /** Writes one build's output to disk: the combined live log plus stdout and stderr on their own. */
 class JobLog {
@@ -477,6 +485,12 @@ export class BuildQueue {
     }
   }
 
+  /** Megabytes free on the disk the data directory is on. */
+  private async freeMb(): Promise<number> {
+    const { bavail, bsize } = await statfs(this.cfg.dataDir);
+    return (bavail * bsize) / MB;
+  }
+
   private async make(
     ws: Workspace,
     args: string[],
@@ -492,11 +506,39 @@ export class BuildQueue {
         captured.bytes += chunk.length;
       }
     };
-    const result = await ws.run(['make', ...args], {
-      timeoutMs: deadline - Date.now(),
-      onStdout: capture('stdout'),
-      onStderr: capture('stderr'),
-    });
+    // A build that is about to fill the disk is stopped: a full disk takes down far more
+    // than this one build (other builds, the server's own records, whatever else the
+    // machine runs).
+    const stop = new AbortController();
+    let diskLow = false;
+    const watch = setInterval(() => {
+      void this.freeMb().then(
+        (free) => {
+          if (free < this.cfg.minFreeMb / 2 && !diskLow) {
+            diskLow = true;
+            this.log.error({ freeMb: Math.round(free) }, 'disk almost full; stopping a build');
+            stop.abort();
+          }
+        },
+        () => {},
+      );
+    }, DISK_CHECK_INTERVAL_MS);
+    let result;
+    try {
+      result = await ws.run(['make', ...args], {
+        timeoutMs: deadline - Date.now(),
+        onStdout: capture('stdout'),
+        onStderr: capture('stderr'),
+        signal: stop.signal,
+      });
+    } finally {
+      clearInterval(watch);
+    }
+    if (diskLow) {
+      throw new BuildError(
+        'The build was stopped because the build server ran low on disk space; try a smaller root partition or fewer image formats, or try again later',
+      );
+    }
     return {
       ...result,
       stdout: Buffer.concat(captured.stdout).toString('utf8'),
@@ -509,8 +551,16 @@ export class BuildQueue {
     const deadline = Date.now() + this.cfg.jobTimeoutSec * 1000;
     const [target, subtarget] = request.target.split('/') as [string, string];
 
-    const { bavail, bsize } = await statfs(this.cfg.dataDir);
-    if (bavail * bsize < MIN_FREE_BYTES) throw new BuildError('The build server is low on disk space; try again later');
+    // Refused up front when the disk could not take it; watched while it runs (see make())
+    // because other builds and other software use the same disk.
+    const needMb = this.cfg.minFreeMb + Math.ceil((request.rootfs_size_mb ?? 0) * DISK_PER_ROOTFS_MB);
+    if ((await this.freeMb()) < needMb) {
+      throw new BuildError(
+        request.rootfs_size_mb
+          ? 'The build server does not have the disk space for a root partition of this size right now; choose a smaller one or try again later'
+          : 'The build server is low on disk space; try again later',
+      );
+    }
 
     let profiles;
     let lease: ImagebuilderLease;
