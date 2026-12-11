@@ -1,0 +1,192 @@
+// 首次启动脚本（uci-defaults）的生成。纯函数，不读任何全局状态。
+
+export interface DefaultsInput {
+  /** LAN IPv4 地址。 */
+  lanIp?: string;
+  /** LAN 子网掩码。 */
+  netmask?: string;
+  /** root 密码的 sha512-crypt 哈希（`$6$…`），不是明文。 */
+  rootPasswordHash?: string;
+  hostname?: string;
+  /** 默认主题名，不带 `luci-theme-` 前缀，例如 `argon`。 */
+  defaultTheme?: string;
+  /** 旁路由模式。 */
+  bypass?: { gateway: string; dns: string[]; keepDhcp: boolean };
+  pppoe?: { username: string; password: string };
+  wifi?: { ssid: string; key: string };
+  disableIpv6?: boolean;
+  /** 后台强制跳转 HTTPS（需要 luci-ssl）。 */
+  httpsRedirect?: boolean;
+}
+
+const HASH_RE = /^\$6\$(rounds=\d+\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}$/;
+
+/** 用单引号包裹，并把内部的单引号写成 `'\''`。 */
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function uciSet(key: string, value: string): string {
+  return `uci set ${key}=${shellQuote(value)}`;
+}
+
+interface Built {
+  sections: string[];
+  commits: string[];
+}
+
+function buildSections(input: DefaultsInput): Built {
+  const sections: string[] = [];
+  const commits: string[] = [];
+  const touch = (config: string) => {
+    if (!commits.includes(config)) commits.push(config);
+  };
+
+  const lan: string[] = [];
+  if (input.lanIp) lan.push(uciSet('network.lan.ipaddr', input.lanIp));
+  if (input.netmask) lan.push(uciSet('network.lan.netmask', input.netmask));
+  if (lan.length) {
+    sections.push(['# LAN address', ...lan].join('\n'));
+    touch('network');
+  }
+
+  if (input.bypass) {
+    const lines = ['# Bypass (side) router: use the main router as gateway'];
+    lines.push(uciSet('network.lan.gateway', input.bypass.gateway));
+    if (input.bypass.dns.length) {
+      lines.push('uci -q delete network.lan.dns');
+      for (const dns of input.bypass.dns) {
+        lines.push(`uci add_list network.lan.dns=${shellQuote(dns)}`);
+      }
+    }
+    touch('network');
+    if (!input.bypass.keepDhcp) {
+      lines.push(uciSet('dhcp.lan.ignore', '1'));
+      touch('dhcp');
+    }
+    sections.push(lines.join('\n'));
+  }
+
+  if (input.pppoe) {
+    sections.push(
+      [
+        '# PPPoE on WAN',
+        'if uci -q get network.wan >/dev/null; then',
+        `  ${uciSet('network.wan.proto', 'pppoe')}`,
+        `  ${uciSet('network.wan.username', input.pppoe.username)}`,
+        `  ${uciSet('network.wan.password', input.pppoe.password)}`,
+        'fi',
+      ].join('\n'),
+    );
+    touch('network');
+  }
+
+  if (input.disableIpv6) {
+    sections.push(
+      [
+        '# Disable IPv6',
+        'uci -q delete network.wan6',
+        'uci -q delete network.lan.ip6assign',
+        'uci -q delete network.globals.ula_prefix',
+        'uci -q delete dhcp.lan.dhcpv6',
+        'uci -q delete dhcp.lan.ra',
+        'uci -q delete dhcp.lan.ndp',
+        `uci set dhcp.@dnsmasq[0].filter_aaaa='1'`,
+      ].join('\n'),
+    );
+    touch('network');
+    touch('dhcp');
+  }
+
+  if (input.hostname) {
+    sections.push(['# Hostname', uciSet('system.@system[0].hostname', input.hostname)].join('\n'));
+    touch('system');
+  }
+
+  if (input.rootPasswordHash) {
+    if (!HASH_RE.test(input.rootPasswordHash)) {
+      throw new Error('rootPasswordHash is not a sha512-crypt hash');
+    }
+    // 哈希只含 ./0-9A-Za-z、$ 和 =，用 | 作 sed 分隔符，整体放在单引号里。
+    const expr = `s|^root:[^:]*:|root:${input.rootPasswordHash}:|`;
+    sections.push(
+      ['# root password (sha512-crypt hash)', `sed -i ${shellQuote(expr)} /etc/shadow`].join('\n'),
+    );
+  }
+
+  if (input.defaultTheme) {
+    sections.push(
+      [
+        '# Default LuCI theme',
+        uciSet('luci.main.mediaurlbase', `/luci-static/${input.defaultTheme}`),
+      ].join('\n'),
+    );
+    touch('luci');
+  }
+
+  if (input.httpsRedirect) {
+    sections.push(
+      ['# Redirect the web interface to HTTPS', uciSet('uhttpd.main.redirect_https', '1')].join(
+        '\n',
+      ),
+    );
+    touch('uhttpd');
+  }
+
+  if (input.wifi) {
+    sections.push(
+      [
+        '# WiFi: enable every radio and set SSID / WPA2 key',
+        'if [ -f /etc/config/wireless ]; then',
+        `  wlan_ssid=${shellQuote(input.wifi.ssid)}`,
+        `  wlan_key=${shellQuote(input.wifi.key)}`,
+        '  i=0',
+        '  while uci -q get "wireless.@wifi-device[$i]" >/dev/null; do',
+        '    uci set "wireless.@wifi-device[$i].disabled=0"',
+        '    i=$((i + 1))',
+        '  done',
+        '  i=0',
+        '  while uci -q get "wireless.@wifi-iface[$i]" >/dev/null; do',
+        '    uci set "wireless.@wifi-iface[$i].disabled=0"',
+        '    uci set "wireless.@wifi-iface[$i].ssid=$wlan_ssid"',
+        '    uci set "wireless.@wifi-iface[$i].encryption=psk2"',
+        '    uci set "wireless.@wifi-iface[$i].key=$wlan_key"',
+        '    i=$((i + 1))',
+        '  done',
+        '  uci commit wireless',
+        'fi',
+      ].join('\n'),
+    );
+  }
+
+  return { sections, commits };
+}
+
+const HEADER = '#!/bin/sh\n# Generated by fwgen. Runs once on first boot.';
+const CUSTOM_MARK = '# ---- custom script ----';
+
+/**
+ * 生成首次启动脚本。
+ * - 没有任何选项也没有追加脚本时返回空串。
+ * - 只有追加脚本时原样返回追加脚本。
+ * - 两者都有时，追加脚本插在生成部分之后、`exit 0` 之前。
+ */
+export function buildDefaults(input: DefaultsInput, custom = ''): string {
+  const { sections, commits } = buildSections(input);
+  const extra = custom.replace(/\r\n?/g, '\n').trim();
+
+  if (sections.length === 0) {
+    return extra ? `${extra}\n` : '';
+  }
+
+  const parts = [HEADER, ...sections];
+  if (commits.length) parts.push(commits.map((c) => `uci commit ${c}`).join('\n'));
+  if (extra) parts.push(`${CUSTOM_MARK}\n${extra}`);
+  parts.push('exit 0');
+  return `${parts.join('\n\n')}\n`;
+}
+
+/** 脚本的 UTF-8 字节数，用来和服务器上限比较。 */
+export function scriptLength(script: string): number {
+  return new TextEncoder().encode(script).length;
+}

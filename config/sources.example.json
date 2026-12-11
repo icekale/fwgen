@@ -1,0 +1,73 @@
+{
+  "sources": [
+    {
+      "id": "istore",
+      "type": "feed",
+      "format": "apk",
+      "url": "https://istore.istoreos.com/repo-apk/all/store",
+      "key": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEybK5eaXsrK06Thc1dbA3FC45Tlp8\n8X5Z831vU6JggiV6tJiwI/B05IsdklTaZE8SYh0XCHcnXSjzRMLtarBisg==\n-----END PUBLIC KEY-----\n",
+      "featured": [
+        {
+          "name": "luci-app-store",
+          "title": {
+            "zh": "iStore 应用商店",
+            "en": "iStore app store"
+          }
+        }
+      ]
+    },
+    {
+      "id": "istore_ipk",
+      "type": "files",
+      "format": "ipk",
+      "files": [
+        {
+          "url": "https://raw.githubusercontent.com/wukongdaily/store/7d68c85c1236d9482b867737eaff425d224b2e79/run/x86/luci-app-store-0.2.0-r3_all.run",
+          "sha256": "4d332d66e1bacb6200ad72eb1256c540f85ac673adb444304c79c14fc997400e",
+          "unpack": true
+        }
+      ],
+      "featured": [
+        {
+          "name": "luci-app-store",
+          "title": {
+            "zh": "iStore 应用商店",
+            "en": "iStore app store"
+          }
+        }
+      ]
+    },
+    {
+      "id": "nikki",
+      "type": "feed",
+      "format": "apk",
+      "url": "https://nikkinikki.pages.dev/openwrt-{series}/{arch}/nikki",
+      "key": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETOwt83tzTFqyvjwimjuuvslR40t6\nXnROMwxZsC0iQAr2hHjuXX8qyhf5WaD2Hd897+Gc1/+4W4DMqroNp5w2Dg==\n-----END PUBLIC KEY-----\n",
+      "series": [
+        "25.12"
+      ],
+      "featured": [
+        {
+          "name": "luci-app-nikki",
+          "title": "Nikki"
+        }
+      ]
+    },
+    {
+      "id": "nikki_ipk",
+      "type": "feed",
+      "format": "ipk",
+      "url": "https://nikkinikki.pages.dev/openwrt-{series}/{arch}/nikki",
+      "key": "RWSrAXyIqregizvXvG9kJI/JoTkaCCPDy6CQrrVQ4IZ8Qgu+iWMql0UW",
+      "series": [
+        "24.10"
+      ],
+      "featured": [
+        {
+          "name": "luci-app-nikki",
+          "title": "Nikki"
+        }
+      ]
+    }
+  ]
+}

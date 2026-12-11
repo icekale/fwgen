@@ -1,0 +1,436 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { loadConfig } from '../src/config.ts';
+import { HttpError } from '../src/errors.ts';
+import { applyImageOptions, packageError, parseManifest, resolvePackages } from '../src/imagebuild.ts';
+import { BuildQuota, clientId } from '../src/ratelimit.ts';
+import { parseBuildRequest, requestHash } from '../src/request.ts';
+import {
+  expandUrl,
+  formatFor,
+  makeselfPayloadOffset,
+  parseOpkgIndex,
+  parsePackageFileName,
+  parseSources,
+  pemKey,
+  usignKey,
+} from '../src/sources.ts';
+import { chownFilter } from '../src/sandbox.ts';
+import { Stats } from '../src/stats.ts';
+import { parseTokens } from '../src/tokens.ts';
+import { SignatureVerifier, compareVersions, isVersion, releasePath, seriesOf } from '../src/upstream.ts';
+
+const limits = { maxPackages: 10, maxDefaultsLength: 100, maxRootfsSizeMb: 1024 };
+const base = { version: '25.12.2', target: 'x86/64', profile: 'generic' };
+
+function rejects(body: unknown, pattern: RegExp) {
+  assert.throws(
+    () => parseBuildRequest(body, limits),
+    (err: unknown) => err instanceof HttpError && err.status === 400 && pattern.test(err.message),
+  );
+}
+
+test('parseBuildRequest accepts a minimal request and normalises it', () => {
+  const req = parseBuildRequest(
+    { ...base, packages: ['vim', '-ppp', 'vim'], client: 'x', distro: 'immortalwrt' },
+    limits,
+  );
+  assert.deepEqual(req, { ...base, packages: ['-ppp', 'vim'], diff_packages: false });
+});
+
+test('parseBuildRequest maps board names to profile ids', () => {
+  assert.equal(parseBuildRequest({ ...base, profile: 'glinet,gl-mt6000' }, limits).profile, 'glinet_gl-mt6000');
+});
+
+test('parseBuildRequest rejects anything that could reach a shell', () => {
+  rejects({ ...base, packages: ['vim; rm -rf /'] }, /Invalid package name/);
+  rejects({ ...base, packages: ['$(id)'] }, /Invalid package name/);
+  rejects({ ...base, packages: ['a b'] }, /Invalid package name/);
+  rejects({ ...base, packages: ['--help'] }, /Invalid package name/);
+  rejects({ ...base, profile: 'generic FILES=/etc' }, /profile/);
+  rejects({ ...base, profile: '../x' }, /profile/);
+  rejects({ ...base, target: 'x86/64/../..' }, /target/);
+  rejects({ ...base, target: 'x86' }, /target/);
+  rejects({ ...base, version: '25.12.2/../..' }, /version/);
+  rejects({ ...base, version: 'snapshot' }, /version/);
+  rejects({ ...base, version: '25.12-SNAPSHOT/..' }, /version/);
+});
+
+test('parseBuildRequest enforces limits and types', () => {
+  rejects({ ...base, packages: Array.from({ length: 11 }, (_, i) => `p${i}`) }, /Too many packages/);
+  rejects({ ...base, defaults: 'x'.repeat(101) }, /too long/);
+  rejects({ ...base, rootfs_size_mb: 2048 }, /rootfs_size_mb/);
+  rejects({ ...base, rootfs_size_mb: 1.5 }, /rootfs_size_mb/);
+  rejects({ ...base, rootfs_size_mb: '512' }, /rootfs_size_mb/);
+  rejects({ ...base, packages: 'vim' }, /packages must be an array/);
+  rejects({ ...base, packages: ['vim', '-vim'] }, /both requested and removed/);
+  rejects({ ...base, image: { formats: ['exe'] } }, /image.formats/);
+  rejects({ ...base, files_id: '../../etc' }, /files_id/);
+  rejects({ ...base, repositories: { evil: 'https://example.org' } }, /repositories/);
+  rejects([], /JSON object/);
+  rejects(null, /JSON object/);
+});
+
+test('parseBuildRequest normalises line endings in defaults and drops empty ones', () => {
+  assert.equal(parseBuildRequest({ ...base, defaults: 'a\r\nb\rc' }, limits).defaults, 'a\nb\nc');
+  assert.equal(parseBuildRequest({ ...base, defaults: '' }, limits).defaults, undefined);
+});
+
+test('parseBuildRequest treats empty filesystem and boot lists as no preference', () => {
+  const req = parseBuildRequest({ ...base, image: { filesystems: [], boot: [], formats: [] } }, limits);
+  assert.deepEqual(req.image, { formats: [] });
+});
+
+test('requestHash ignores ordering and duplicates but not content', () => {
+  const a = parseBuildRequest({ ...base, packages: ['b', 'a'], image: { formats: ['vmdk', 'iso'] } }, limits);
+  const b = parseBuildRequest({ ...base, packages: ['a', 'b', 'a'], image: { formats: ['iso', 'vmdk'] } }, limits);
+  const c = parseBuildRequest({ ...base, packages: ['a', 'b'], image: { formats: ['iso'] } }, limits);
+  const d = parseBuildRequest(
+    { ...base, packages: ['a', 'b'], defaults: 'x', image: { formats: ['iso', 'vmdk'] } },
+    limits,
+  );
+  assert.equal(requestHash(a), requestHash(b));
+  assert.notEqual(requestHash(a), requestHash(c));
+  assert.notEqual(requestHash(a), requestHash(d));
+  assert.match(requestHash(a), /^[0-9a-f]{32}$/);
+});
+
+const CONFIG = [
+  'CONFIG_TARGET_ROOTFS_TARGZ=y',
+  'CONFIG_TARGET_ROOTFS_EXT4FS=y',
+  'CONFIG_TARGET_ROOTFS_SQUASHFS=y',
+  '# CONFIG_TARGET_ROOTFS_EROFS is not set',
+  'CONFIG_GRUB_IMAGES=y',
+  'CONFIG_GRUB_EFI_IMAGES=y',
+  'CONFIG_ISO_IMAGES=y',
+  'CONFIG_QCOW2_IMAGES=y',
+  'CONFIG_VMDK_IMAGES=y',
+  'CONFIG_TARGET_IMAGES_GZIP=y',
+  '',
+].join('\n');
+
+const enabled = (config: string) =>
+  config
+    .split('\n')
+    .filter((l) => l.endsWith('=y'))
+    .map((l) => l.replace(/^CONFIG_|=y$/g, ''));
+
+test('applyImageOptions leaves the config alone without options', () => {
+  assert.equal(applyImageOptions(CONFIG, undefined), CONFIG);
+  assert.equal(applyImageOptions(CONFIG, {}), CONFIG);
+});
+
+test('applyImageOptions switches off what was not asked for', () => {
+  const out = applyImageOptions(CONFIG, { filesystems: ['squashfs'], boot: ['efi'], formats: ['vmdk'] });
+  assert.deepEqual(enabled(out), ['TARGET_ROOTFS_SQUASHFS', 'GRUB_EFI_IMAGES', 'VMDK_IMAGES', 'TARGET_IMAGES_GZIP']);
+  assert.ok(out.includes('# CONFIG_TARGET_ROOTFS_EXT4FS is not set'));
+  assert.equal(out.split('\n').length, CONFIG.split('\n').length);
+});
+
+test('applyImageOptions never enables anything and never leaves a group empty', () => {
+  const noExt4 = CONFIG.replace('CONFIG_TARGET_ROOTFS_EXT4FS=y', '# CONFIG_TARGET_ROOTFS_EXT4FS is not set');
+  // ext4 is not available here, so asking for only ext4 must not disable squashfs and targz.
+  const out = applyImageOptions(noExt4, { filesystems: ['ext4'] });
+  assert.ok(!enabled(out).includes('TARGET_ROOTFS_EXT4FS'));
+  assert.ok(enabled(out).includes('TARGET_ROOTFS_SQUASHFS'));
+  // A target without any VM formats is unaffected by asking for one.
+  const router = 'CONFIG_TARGET_ROOTFS_SQUASHFS=y\n';
+  assert.equal(applyImageOptions(router, { formats: ['vmdk'], boot: ['efi'] }), router);
+});
+
+test('applyImageOptions with an empty formats list disables every VM format', () => {
+  const out = applyImageOptions(CONFIG, { formats: [] });
+  assert.deepEqual(
+    enabled(out).filter((s) => /ISO|QCOW2|VMDK/.test(s)),
+    [],
+  );
+  assert.ok(enabled(out).includes('GRUB_IMAGES'));
+});
+
+test('resolvePackages passes packages through unless diff_packages is set', () => {
+  assert.deepEqual(resolvePackages({ packages: ['-ppp', 'vim'], diff_packages: false }, ['ppp', 'luci'], []), [
+    '-ppp',
+    'vim',
+  ]);
+  assert.deepEqual(
+    resolvePackages({ packages: ['luci', 'vim'], diff_packages: true }, ['ppp', 'luci'], ['kmod-a', '-kmod-b']),
+    ['-kmod-a', '-ppp', 'luci', 'vim'],
+  );
+});
+
+test('parseManifest reads name and version pairs', () => {
+  assert.deepEqual(parseManifest('Building package index...\nbase-files - 1950~0c4c\nluci - 26.298\n\n'), {
+    'base-files': '1950~0c4c',
+    luci: '26.298',
+  });
+});
+
+test('packageError explains apk and opkg failures', () => {
+  const apk =
+    'ERROR: unable to select packages:\n  nope (no such package):\n    required by: world[nope]\nmake[2]: *** Error 1\n';
+  assert.equal(packageError(apk), 'Impossible package selection: nope (no such package) required by: world[nope]');
+  const opkg = "Collected errors:\n * opkg_install_cmd: Cannot install package nope.\nUnknown package 'nope'.\n";
+  assert.match(packageError(opkg) ?? '', /Cannot install package nope/);
+  assert.equal(packageError('make: *** something else\n'), undefined);
+});
+
+test('clientId groups IPv6 by /64 and unwraps mapped IPv4', () => {
+  assert.equal(clientId('203.0.113.7'), '203.0.113.7');
+  assert.equal(clientId('::ffff:203.0.113.7'), '203.0.113.7');
+  assert.equal(clientId('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), clientId('2001:0db8:0001:0002::1'));
+  assert.notEqual(clientId('2001:db8:1:2::1'), clientId('2001:db8:1:3::1'));
+  assert.equal(clientId('::1'), '0:0:0:0::/64');
+});
+
+test('BuildQuota allows a fixed number of builds per sliding hour', () => {
+  const quota = new BuildQuota(2);
+  const t0 = 1_000_000;
+  assert.equal(quota.retryAfter('a', t0), 0);
+  quota.record('a', t0);
+  quota.record('a', t0 + 60_000);
+  assert.equal(quota.retryAfter('a', t0 + 120_000), 3600 - 120);
+  assert.equal(quota.retryAfter('b', t0 + 120_000), 0);
+  assert.equal(quota.retryAfter('a', t0 + 3_600_000), 0);
+  quota.sweep(t0 + 2 * 3_600_000 + 60_000);
+  assert.equal(quota.retryAfter('a', t0 + 2 * 3_600_000 + 60_000), 0);
+});
+
+test('compareVersions orders releases numerically', () => {
+  assert.ok(compareVersions('25.12.2', '24.10.7') > 0);
+  assert.ok(compareVersions('24.10.10', '24.10.9') > 0);
+  assert.equal(compareVersions('24.10.0', '24.10.0'), 0);
+});
+
+test('loadConfig validates its input', () => {
+  const ok = loadConfig({ FWGEN_DATA_DIR: '/srv/fwgen/data' });
+  assert.equal(ok.port, 8787);
+  assert.equal(ok.asuUrl, 'https://sysupgrade.immortalwrt.org');
+  assert.equal(loadConfig({ FWGEN_DATA_DIR: '/srv/fwgen/data', FWGEN_ASU_URL: '' }).asuUrl, '');
+  assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/srv/my data' }), /characters make cannot handle/);
+  assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKENS: 'short' }), /at least 16/);
+  assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKEN_REQUIRED: 'true' }), /FWGEN_TOKENS is empty/);
+  assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_PORT: 'abc' }), /FWGEN_PORT/);
+  assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TRUST_PROXY: '2' }), /FWGEN_TRUST_PROXY/);
+  assert.deepEqual(ok.upstreamUrls, ['https://downloads.immortalwrt.org']);
+  assert.deepEqual(
+    loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_UPSTREAM_URL: 'https://a.test/x/, https://b.test https://a.test/x' })
+      .upstreamUrls,
+    ['https://a.test/x', 'https://b.test'],
+  );
+  assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_UPSTREAM_URL: 'ftp://a.test' }), /FWGEN_UPSTREAM_URL/);
+  assert.deepEqual(loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TRUST_PROXY: 'loopback, 172.16.0.0/12' }).trustProxy, [
+    'loopback',
+    '172.16.0.0/12',
+  ]);
+});
+
+const USIGN = 'RWSlbxYnTG1Ia0BvB+xd7YdP7QDQACljfpve7sx9KYq94QgIqtlljuME';
+const PEM_BODY =
+  'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETOwt83tzTFqyvjwimjuuvslR40t6XnROMwxZsC0iQAr2hHjuXX8qyhf5WaD2Hd897+Gc1/+4W4DMqroNp5w2Dg==';
+
+test('usignKey names the key file after the fingerprint inside the key', () => {
+  const key = usignKey(`untrusted comment: istore key\n${USIGN}\n`, 'x');
+  assert.equal(key.fileName, 'a56f16274c6d486b');
+  assert.equal(key.content, `untrusted comment: x\n${USIGN}\n`);
+  assert.equal(usignKey(USIGN, 'x').fileName, 'a56f16274c6d486b');
+  assert.throws(() => usignKey('not a key', 'x'), /usign/);
+  assert.throws(() => usignKey(PEM_BODY, 'x'), /usign/);
+});
+
+test('pemKey accepts a PEM file or its bare body', () => {
+  const pem = `-----BEGIN PUBLIC KEY-----\n${PEM_BODY.slice(0, 64)}\n${PEM_BODY.slice(64)}\n-----END PUBLIC KEY-----\n`;
+  assert.equal(pemKey(pem, 'k.pem').content, pem);
+  assert.equal(pemKey(PEM_BODY, 'k.pem').content, pem);
+  assert.throws(() => pemKey('-----BEGIN PUBLIC KEY-----\n$(id)\n-----END PUBLIC KEY-----', 'k.pem'), /PEM/);
+});
+
+test('parsePackageFileName splits name and version', () => {
+  assert.deepEqual(parsePackageFileName('luci-app-store-0.2.0-r3.apk'), { name: 'luci-app-store', version: '0.2.0-r3' });
+  assert.deepEqual(parsePackageFileName('luci-lib-taskd-1.0.25.apk'), { name: 'luci-lib-taskd', version: '1.0.25' });
+  assert.deepEqual(parsePackageFileName('luci-i18n-aurora-config-zh-cn-26.037.70024~95fddff.apk'), {
+    name: 'luci-i18n-aurora-config-zh-cn',
+    version: '26.037.70024~95fddff',
+  });
+  assert.deepEqual(parsePackageFileName('luci-app-store_0.2.1-r1_all.ipk'), { name: 'luci-app-store', version: '0.2.1-r1' });
+  assert.equal(parsePackageFileName('install25.sh'), null);
+  assert.equal(parsePackageFileName('../evil-1.0.apk'), null);
+  assert.equal(parsePackageFileName('noversion.apk'), null);
+});
+
+test('parseOpkgIndex reads package names and versions', () => {
+  const text =
+    'Package: luci-app-store\nVersion: 0.2.1-r1\nDepends: libc\n\nPackage: taskd\nVersion: 1.0.3-2\n\nPackage: bad name\nVersion: 1\n';
+  assert.deepEqual(parseOpkgIndex(text), { 'luci-app-store': '0.2.1-r1', taskd: '1.0.3-2' });
+});
+
+test('makeselfPayloadOffset finds the archive at the end of an installer', () => {
+  const header = Buffer.from('#!/bin/sh\nlabel="x"\nfilesizes="100"\nexit 0\n');
+  assert.equal(makeselfPayloadOffset(header, header.length + 100), header.length);
+  assert.equal(makeselfPayloadOffset(header, 50), -1);
+  assert.equal(makeselfPayloadOffset(Buffer.from('filesizes="100"\n'), 500), -1);
+  assert.equal(makeselfPayloadOffset(Buffer.from('#!/bin/sh\necho hi\n'), 500), -1);
+});
+
+test('formatFor and expandUrl follow the release', () => {
+  assert.equal(formatFor('24.10.7'), 'ipk');
+  assert.equal(formatFor('25.12.0'), 'apk');
+  assert.equal(
+    expandUrl('https://x.test/{series}/{arch}/{target}-{subtarget}/{version}', {
+      version: '25.12.2',
+      target: 'x86/64',
+      arch: 'x86_64',
+    }),
+    'https://x.test/25.12/x86_64/x86-64/25.12.2',
+  );
+});
+
+test('parseSources validates a sources file', () => {
+  const sources = parseSources({
+    sources: [
+      {
+        id: 'istore',
+        type: 'feed',
+        format: 'ipk',
+        url: 'https://istore.test/repo/all/store/Packages.gz',
+        key: USIGN,
+        featured: ['luci-app-store', { name: 'taskd', title: { zh: '任务' } }],
+      },
+      { id: 'nikki', type: 'feed', format: 'apk', series: ['25.12'], url: 'https://n.test/{arch}/nikki/', key: PEM_BODY },
+      {
+        id: 'loose',
+        type: 'files',
+        format: 'apk',
+        architectures: ['x86_64'],
+        files: ['https://f.test/a-1.0.apk', { url: 'https://f.test/b.run', sha256: 'a'.repeat(64), unpack: true }],
+      },
+    ],
+  });
+  assert.equal(sources.length, 3);
+  const [istore, nikki, loose] = sources;
+  assert.ok(istore?.type === 'feed' && nikki?.type === 'feed' && loose?.type === 'files');
+  assert.equal(istore.url, 'https://istore.test/repo/all/store');
+  assert.equal(istore.key.fileName, 'a56f16274c6d486b');
+  assert.deepEqual(istore.featured, [
+    { name: 'luci-app-store', title: { zh: 'luci-app-store', en: 'luci-app-store' } },
+    { name: 'taskd', title: { zh: '任务', en: '任务' } },
+  ]);
+  assert.equal(nikki.url, 'https://n.test/{arch}/nikki');
+  assert.equal(nikki.key.fileName, 'fwgen-nikki.pem');
+  assert.deepEqual(loose.files, [
+    { url: 'https://f.test/a-1.0.apk', sha256: undefined, unpack: false },
+    { url: 'https://f.test/b.run', sha256: 'a'.repeat(64), unpack: true },
+  ]);
+
+  const bad = (source: object, pattern: RegExp) => assert.throws(() => parseSources({ sources: [source] }), pattern);
+  const feed = { id: 'x', type: 'feed', format: 'ipk', url: 'https://x.test/f', key: USIGN };
+  bad({ ...feed, id: 'Bad-Id' }, /sources\[0\]\.id/);
+  bad({ ...feed, format: 'deb' }, /format/);
+  bad({ ...feed, key: undefined }, /feeds must be signed/);
+  bad({ ...feed, key: PEM_BODY }, /usign/);
+  bad({ ...feed, url: 'https://x.test/f\nsrc/gz evil https://evil.test' }, /url/);
+  bad({ ...feed, url: 'https://x.test/{nope}' }, /unknown placeholder/);
+  bad({ ...feed, url: 'file:///etc' }, /url/);
+  bad({ ...feed, series: ['25.12.2'] }, /series/);
+  bad({ ...feed, featured: [{ name: 'a b' }] }, /featured/);
+  bad({ ...feed, type: 'git' }, /type/);
+  bad({ id: 'x', type: 'files', format: 'apk', files: [] }, /files/);
+  bad({ id: 'x', type: 'files', format: 'apk', files: [{ url: 'https://f.test/a.apk', sha256: 'zz' }] }, /sha256/);
+  assert.throws(() => parseSources({ sources: [feed, feed] }), /used twice/);
+  assert.throws(() => parseSources([]), /JSON object/);
+});
+
+test('versions: releases, release-branch snapshots and the development snapshot', () => {
+  for (const v of ['25.12.2', '25.12-SNAPSHOT', 'SNAPSHOT']) assert.ok(isVersion(v), v);
+  for (const v of ['25.12', 'snapshot', '25.12.2-SNAPSHOT', '../SNAPSHOT', 'SNAPSHOT/..', '']) assert.ok(!isVersion(v), v);
+  assert.equal(releasePath('25.12.2'), 'releases/25.12.2');
+  assert.equal(releasePath('25.12-SNAPSHOT'), 'releases/25.12-SNAPSHOT');
+  assert.equal(releasePath('SNAPSHOT'), 'snapshots');
+  assert.equal(seriesOf('25.12.2'), '25.12');
+  assert.equal(seriesOf('24.10-SNAPSHOT'), '24.10');
+  assert.equal(seriesOf('SNAPSHOT'), 'snapshot');
+  assert.equal(formatFor('24.10-SNAPSHOT'), 'ipk');
+  assert.equal(formatFor('25.12-SNAPSHOT'), 'apk');
+  assert.equal(formatFor('SNAPSHOT'), 'apk');
+  assert.equal(formatFor('26.4.0'), 'apk');
+});
+
+test('SignatureVerifier refuses signatures it cannot vouch for', () => {
+  const verifier = new SignatureVerifier(['RWQ/2QEfNAtQ3csOLH+4IytQyH3e+wOAn0rLo0iTGG5f7FTw/hfzfwVM']);
+  const fromKey = (id: string) =>
+    `untrusted comment: x\n${Buffer.concat([Buffer.from('Ed'), Buffer.from(id, 'hex'), Buffer.alloc(64)]).toString('base64')}\n`;
+  assert.equal(verifier.check(Buffer.from('m'), fromKey('3fd9011f340b50dd')), 'the signature does not match');
+  assert.match(verifier.check(Buffer.from('m'), fromKey('0000000000000000')) ?? '', /does not know \(0000000000000000\)/);
+  assert.equal(verifier.check(Buffer.from('m'), 'garbage'), 'the signature file is malformed');
+  assert.throws(() => new SignatureVerifier(['not a key']), /usign/);
+});
+
+test('chownFilter is a well-formed program for the architectures it knows', () => {
+  for (const arch of ['x64', 'arm64']) {
+    const program = chownFilter(arch, 1000, 1000)!;
+    assert.equal(program.length % 8, 0);
+    const count = program.length / 8;
+    for (let i = 0; i < count; i++) {
+      const code = program.readUInt16LE(i * 8);
+      assert.ok([0x20, 0x15, 0x06].includes(code));
+      // Every jump lands inside the program.
+      if (code === 0x15) {
+        assert.ok(i + 1 + program.readUInt8(i * 8 + 2) < count);
+        assert.ok(i + 1 + program.readUInt8(i * 8 + 3) < count);
+      }
+    }
+    // It ends by returning: deny (EPERM), then allow.
+    assert.equal(program.readUInt32LE((count - 2) * 8 + 4), 0x00050001);
+    assert.equal(program.readUInt32LE((count - 1) * 8 + 4), 0x7fff0000);
+  }
+  assert.equal(chownFilter('riscv64', 0, 0), undefined);
+});
+
+test('parseTokens validates a tokens file', () => {
+  const tokens = parseTokens({
+    tokens: [
+      { name: 'alice', token: 'alice-token-0123456789', builds_per_hour: 3, files: true, expires: '2030-01-01' },
+      { name: 'bob', sha256: 'a'.repeat(64) },
+    ],
+  });
+  assert.equal(tokens[0]?.buildsPerHour, 3);
+  assert.equal(tokens[0]?.files, true);
+  assert.equal(tokens[0]?.expires, Date.parse('2030-01-01'));
+  assert.equal(tokens[1]?.files, false);
+  assert.equal(tokens[1]?.buildsPerHour, undefined);
+  const bad = (entry: object, pattern: RegExp) => assert.throws(() => parseTokens({ tokens: [entry] }), pattern);
+  bad({ token: 'alice-token-0123456789' }, /name/);
+  bad({ name: 'x', token: 'short' }, /at least 16/);
+  bad({ name: 'x' }, /exactly one/);
+  bad({ name: 'x', token: 'alice-token-0123456789', sha256: 'a'.repeat(64) }, /exactly one/);
+  bad({ name: 'x', sha256: 'zz' }, /sha256/);
+  bad({ name: 'x', token: 'alice-token-0123456789', builds_per_hour: 0 }, /builds_per_hour/);
+  bad({ name: 'x', token: 'alice-token-0123456789', expires: 'soon' }, /expires/);
+  bad({ name: 'x', token: 'alice-token-0123456789', files: 'yes' }, /files/);
+  assert.throws(() => parseTokens({ tokens: [{ name: 'x', sha256: 'a'.repeat(64) }, { name: 'x', sha256: 'b'.repeat(64) }] }), /used twice/);
+  assert.throws(() => parseTokens([]), /tokens/);
+});
+
+test('BuildQuota takes a per-client limit', () => {
+  const quota = new BuildQuota(1);
+  quota.record('t', 1000);
+  assert.ok(quota.retryAfter('t', 2000) > 0);
+  assert.equal(quota.retryAfter('t', 2000, 2), 0);
+  quota.record('t', 2000);
+  assert.ok(quota.retryAfter('t', 3000, 2) > 0);
+});
+
+test('Stats counts outcomes per day and per device', () => {
+  const stats = new Stats('/nonexistent');
+  const day = new Date('2026-12-11T10:00:00Z');
+  stats.finished(true, '25.12.2 x86/64 generic', 40, day);
+  stats.finished(false, '25.12.2 x86/64 generic', 20, day);
+  stats.finished(true, '24.10.7 a/b c', 30, new Date('2026-12-12T10:00:00Z'));
+  stats.count('cached', day);
+  const report = stats.report() as { totals: Record<string, number>; days: Record<string, { built: number }>; top_devices: object[] };
+  assert.equal(report.totals.built, 2);
+  assert.equal(report.totals.failed, 1);
+  assert.equal(report.totals.cached, 1);
+  assert.equal(report.totals.average_build_seconds, 30);
+  assert.equal(report.days['2026-12-11']?.built, 1);
+  assert.deepEqual(report.top_devices[0], { device: '25.12.2 x86/64 generic', builds: 2 });
+});

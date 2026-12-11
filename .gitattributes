@@ -1,0 +1,2 @@
+# Everything is used on Linux (Docker, WSL): keep LF on every platform.
+* text=auto eol=lf

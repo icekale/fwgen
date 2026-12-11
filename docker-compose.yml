@@ -1,0 +1,31 @@
+services:
+  fwgen:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    # Reachable only from this host: put a TLS reverse proxy (Caddy, nginx) in front of it.
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - fwgen-data:/data
+      # Optional files the server reads: the sources file (FWGEN_SOURCES_FILE=/config/sources.json)
+      # and the tokens file (FWGEN_TOKENS_FILE=/config/tokens.json).
+      - ./config:/config:ro
+    # Every build runs in its own sandbox (bubblewrap) inside the container. Creating
+    # that sandbox takes a few system calls Docker blocks by default, and mounts that
+    # Docker's AppArmor profile denies:
+    #  - the seccomp profile is Docker's default plus exactly those calls;
+    #  - AppArmor confinement is lifted for this container.
+    # The server itself still runs as an unprivileged user with no capabilities.
+    security_opt:
+      - seccomp=./docker/seccomp.json
+      - apparmor=unconfined
+    cap_drop:
+      - ALL
+    # A build must not be able to take the whole machine down.
+    pids_limit: 4096
+    mem_limit: 6g
+
+volumes:
+  fwgen-data:

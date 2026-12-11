@@ -1,0 +1,15 @@
+{
+  "tokens": [
+    {
+      "name": "alice",
+      "token": "CHANGE-ME",
+      "builds_per_hour": 20,
+      "expires": "2027-12-31"
+    },
+    {
+      "name": "admin",
+      "sha256": "CHANGE-ME: output of  printf %s YOUR_TOKEN | sha256sum",
+      "files": true
+    }
+  ]
+}
