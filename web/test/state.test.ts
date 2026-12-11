@@ -212,7 +212,13 @@ describe('validation', () => {
     expect(errors.lanIp?.key).toBe('err.ip');
     expect(errors.hostname?.key).toBe('err.hostname');
     expect(errors.wifiKey?.key).toBe('err.wifiKey');
-    expect(errors.pppoe?.key).toBe('err.pppoeBoth');
+    // 账号在、密码没了（密码不保存）：提示重新填密码。
+    expect(errors.pppoe?.key).toBe('err.pppoePasswordMissing');
+    form.wifiKey = '';
+    form.pppoeUser = '';
+    form.pppoePassword = 'secret';
+    expect(state.fieldErrors.value.wifiKey?.key).toBe('err.wifiKeyMissing');
+    expect(state.fieldErrors.value.pppoe?.key).toBe('err.pppoeBoth');
     expect(errors.rootfs).toEqual({ key: 'err.rootfs', params: { max: 2048 } });
     expect(errors.packages?.key).toBe('err.packages');
     expect(errors.imgBoot?.key).toBe('err.imgBoot');

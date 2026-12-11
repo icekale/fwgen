@@ -342,7 +342,7 @@ describe('build views', () => {
     build.build.log = 'Downloading ImageBuilder…';
     const html = await render();
     expect(html).toContain('正在构建');
-    expect(html).toContain('前面还有 2 个任务');
+    expect(html).toContain('排在第 2 位');
     expect(html).toContain('Downloading ImageBuilder…');
     expect(html).not.toContain('构建固件');
     // 构建页不显示后端切换。
@@ -440,6 +440,23 @@ describe('build views', () => {
 });
 
 describe('additions', () => {
+  it('lists the recent builds of this browser on the first step, and nothing when there are none', async () => {
+    state.overview.value = overviewFixture();
+    expect(await render()).not.toContain('最近的构建');
+    localStorage.setItem(
+      'fwgen.builds',
+      JSON.stringify({
+        [`self:${HASH}`]: { lanIp: '', passwordSet: false, deviceTitle: 'Generic <x86>', at: Date.now(), version: '25.12.2' },
+      }),
+    );
+    build.loadRecentBuilds();
+    const html = await render();
+    expect(html).toContain('最近的构建');
+    expect(html).toContain(`href="#/build/self/${HASH}"`);
+    expect(html).toContain('Generic &lt;x86&gt;');
+    expect(html).toContain('25.12.2 · 自建后端');
+  });
+
   it('uses the English site title in English, and falls back to the default one', async () => {
     state.overview.value = { ...overviewFixture(), site: { title: '测试站', title_en: 'Test Firmware Builder', notice: '' } };
     state.form.version = '25.12.2';

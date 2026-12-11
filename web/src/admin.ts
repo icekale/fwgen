@@ -134,6 +134,12 @@ async function load(pass: string): Promise<void> {
 export async function adminSignIn(value: string): Promise<boolean> {
   const candidate = value.trim();
   if (!candidate) return false;
+  // 密码放在请求头里发出去，里面带不了空格和 ASCII 以外的字符；服务器也不接受这样的密码，
+  // 所以它一定不对，不用发（浏览器也发不出去）。
+  if (!/^[\x21-\x7e]+$/.test(candidate)) {
+    admin.error = t('admin.wrongPassword');
+    return false;
+  }
   password = candidate;
   const ok = await run(load);
   if (ok) sessionSet(candidate);

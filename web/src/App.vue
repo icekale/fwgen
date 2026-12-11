@@ -11,6 +11,7 @@ import GithubDialog from './components/GithubDialog.vue';
 import ImageOptions from './components/ImageOptions.vue';
 import ImportNotice from './components/ImportNotice.vue';
 import PackageSection from './components/PackageSection.vue';
+import RecentBuilds from './components/RecentBuilds.vue';
 import ScriptSection from './components/ScriptSection.vue';
 import StepNav from './components/StepNav.vue';
 import SubmitBar from './components/SubmitBar.vue';
@@ -194,6 +195,7 @@ watch(imported, (notice) => {
         <div class="panels">
           <div v-show="currentTab === 'device'" class="panel">
             <DeviceSearch />
+            <RecentBuilds />
           </div>
           <template v-if="deviceReady">
             <div v-show="currentTab === 'packages'" class="panel">

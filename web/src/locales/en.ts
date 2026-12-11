@@ -194,6 +194,10 @@ const en: Record<keyof typeof zh, string> = {
   'err.ssid': 'The WiFi name must be 1 to 32 bytes long',
   'err.ssidRequired': 'Enter a WiFi name',
   'err.wifiKey': 'The WiFi password must be 8 to 63 characters long',
+  'err.wifiKeyMissing':
+    'Enter the WiFi password (8 to 63 characters). Passwords are not kept in the browser, so they have to be entered again after reopening the page',
+  'err.pppoePasswordMissing':
+    'Enter the PPPoE password. Passwords are not kept in the browser, so they have to be entered again after reopening the page',
   'err.rootfs': 'Enter a whole number between 1 and {max}',
   'err.imgFs': 'Select at least one filesystem',
   'err.imgBoot': 'Select at least one boot mode',
@@ -346,12 +350,17 @@ const en: Record<keyof typeof zh, string> = {
 
   'progress.title': 'Building',
   'progress.queued': 'Queued',
-  'progress.queuePos': '{n} jobs ahead',
+  'progress.queuePos': 'Number {n} in the queue',
   'progress.prepare': 'Preparing ImageBuilder',
   'progress.validate': 'Checking packages',
   'progress.building': 'Building images',
   'progress.done': 'Done',
   'progress.keepOpen': 'You can close this page and come back to the same address for the result.',
+  'progress.firstBuild':
+    ' The first build for a platform has to download the ImageBuilder and the packages first: it takes a few minutes, and the log may stand still for a while. Later builds are a good deal faster.',
+  'recent.title': 'Recent builds',
+  'recent.hint': 'Kept in this browser only. A firmware can no longer be opened once its download period is over.',
+  'recent.clear': 'Clear list',
   'progress.elapsed': 'Elapsed {time}',
   'progress.log': 'Live log',
   'progress.logEmpty': 'Waiting for output…',

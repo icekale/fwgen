@@ -605,7 +605,9 @@ export const fieldErrors = computed<Partial<Record<FieldName, FieldError>>>(() =
   }
 
   if (form.pppoeUser || form.pppoePassword) {
-    if (!form.pppoeUser || !form.pppoePassword) errors.pppoe = { key: 'err.pppoeBoth' };
+    // 密码不保存在浏览器里：回到页面时账号还在、密码没了，这时要说清楚是让人重新填。
+    if (!form.pppoePassword) errors.pppoe = { key: 'err.pppoePasswordMissing' };
+    else if (!form.pppoeUser) errors.pppoe = { key: 'err.pppoeBoth' };
     else if (hasControlChars(form.pppoeUser) || hasControlChars(form.pppoePassword)) {
       errors.pppoe = { key: 'err.control' };
     }
@@ -614,7 +616,8 @@ export const fieldErrors = computed<Partial<Record<FieldName, FieldError>>>(() =
   if (form.wifiSsid || form.wifiKey) {
     if (!form.wifiSsid) errors.wifiSsid = { key: 'err.ssidRequired' };
     else if (!isSsid(form.wifiSsid) || hasControlChars(form.wifiSsid)) errors.wifiSsid = { key: 'err.ssid' };
-    if (!isWifiKey(form.wifiKey) || hasControlChars(form.wifiKey)) errors.wifiKey = { key: 'err.wifiKey' };
+    if (!form.wifiKey) errors.wifiKey = { key: 'err.wifiKeyMissing' };
+    else if (!isWifiKey(form.wifiKey) || hasControlChars(form.wifiKey)) errors.wifiKey = { key: 'err.wifiKey' };
   }
 
   if (showRootfs.value && form.rootfsSize !== '') {

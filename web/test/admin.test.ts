@@ -59,6 +59,16 @@ describe('signing in', () => {
     expect(admin.hasAdminPassword()).toBe(false);
   });
 
+  it('does not send a password that could not travel in a header', async () => {
+    listing();
+    for (const unusable of ['correct horse battery', '一个很长的中文密码']) {
+      expect(await admin.adminSignIn(unusable)).toBe(false);
+      expect(admin.admin.error).toBe('管理员密码不对。');
+    }
+    expect(server.calls).toHaveLength(0);
+    expect(session.size).toBe(0);
+  });
+
   it('loads the tokens with the right password, and keeps it for this tab only', async () => {
     listing();
     expect(await admin.adminSignIn(`  ${PASSWORD} `)).toBe(true);

@@ -21,7 +21,11 @@ const stage = computed(() => {
   return index >= 0 ? index : 1;
 });
 
-const queuePosition = computed(() => build.response?.queue_position ?? 0);
+/** 排在第几位（从 1 数起）。官方 ASU 给的是从 0 数起的位置，0 也可能表示不知道。 */
+const queuePosition = computed(() => {
+  const position = build.response?.queue_position ?? 0;
+  return build.kind === 'asu' && position > 0 ? position + 1 : position;
+});
 
 const now = ref(Date.now());
 let clock: ReturnType<typeof setInterval> | undefined;
@@ -101,7 +105,10 @@ watch(
     </ol>
 
     <p v-if="build.netError" class="alert warn" role="status">{{ t('progress.netRetry') }}</p>
-    <p class="hint">{{ t('progress.keepOpen') }}</p>
+    <p class="hint">
+      {{ t('progress.keepOpen') }}
+      <template v-if="build.kind === 'self'">{{ t('progress.firstBuild') }}</template>
+    </p>
 
     <label class="check" :class="{ blocked: notifyBlocked }">
       <input type="checkbox" :checked="notifyActive" :disabled="notifyBlocked" @change="onNotifyChange" />

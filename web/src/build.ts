@@ -1,5 +1,5 @@
 // 构建流程：提交、轮询、实时日志，以及与地址栏 hash 的同步。
-import { reactive } from 'vue';
+import { reactive, ref } from 'vue';
 import { ApiError, getBuild, getLog, postBuild, type Backend } from './api';
 import { captchaToken, resetCaptcha } from './captcha';
 import { t } from './i18n';
@@ -39,6 +39,21 @@ export interface BuildSummary {
   lanIp: string;
   passwordSet: boolean;
   deviceTitle: string;
+  at: number;
+  /** 固件版本，只用于「最近的构建」列表；老记录里没有。 */
+  version?: string;
+  /** 仅 GitHub：构建所在的仓库，列表里的链接要用。 */
+  repo?: BuildRepo;
+}
+
+/** 「最近的构建」列表里的一项。 */
+export interface RecentBuild {
+  kind: BackendKind;
+  hash: string;
+  /** 这次构建的地址（location.hash 的形式）。 */
+  address: string;
+  deviceTitle: string;
+  version: string;
   at: number;
 }
 
@@ -114,6 +129,76 @@ function saveSummary(key: string, summary: BuildSummary): void {
   } catch {
     // 存不了就没有提示而已。
   }
+  loadRecentBuilds();
+}
+
+function forgetSummary(key: string): void {
+  try {
+    const all = readSummaries();
+    if (!(key in all)) return;
+    delete all[key];
+    localStorage.setItem(SUMMARY_KEY, JSON.stringify(all));
+  } catch {
+    // 同上。
+  }
+  loadRecentBuilds();
+}
+
+// ---------------------------------------------------------------- 最近的构建
+
+const HOUR_MS = 3_600_000;
+/** 列表里最多显示几项。 */
+const RECENT_LIMIT = 5;
+
+/**
+ * 一次构建在列表里留多久：留到结果大概还在的时候为止。自建后端按站点的保留时间
+ * （从提交算起，所以多留一小时给构建本身）；官方 ASU 没有公布保留多久，按一天算；
+ * GitHub 上的结果是仓库里的 Release，留一周。
+ */
+function recentWindowMs(kind: BackendKind): number {
+  if (kind === 'self') return ((overview.value?.server.result_ttl_hours ?? 24) + 1) * HOUR_MS;
+  return kind === 'github' ? 7 * 24 * HOUR_MS : 24 * HOUR_MS;
+}
+
+function addressOf(kind: BackendKind, hash: string, repo: BuildRepo | null | undefined): string {
+  const at = kind === 'github' && repo ? `${repo.owner}/${repo.repo}/` : '';
+  return `#/build/${kind}/${at}${hash}`;
+}
+
+/** 本浏览器发起过、结果大概还在的构建，最近的在前。 */
+export const recentBuilds = ref<RecentBuild[]>([]);
+
+export function loadRecentBuilds(now: number = Date.now()): void {
+  const list: RecentBuild[] = [];
+  for (const [key, summary] of Object.entries(readSummaries())) {
+    const cut = key.indexOf(':');
+    const kind = key.slice(0, cut) as BackendKind;
+    const hash = key.slice(cut + 1);
+    if (!summary || typeof summary.at !== 'number' || typeof summary.deviceTitle !== 'string') continue;
+    const address = addressOf(kind, hash, summary.repo);
+    // 存下来的东西可能被别的版本或别人改过：拼出的地址得是本页认得的。
+    if (!parseLocationHash(address)) continue;
+    if (summary.at > now || now - summary.at > recentWindowMs(kind)) continue;
+    list.push({
+      kind,
+      hash,
+      address,
+      deviceTitle: summary.deviceTitle,
+      version: typeof summary.version === 'string' ? summary.version : '',
+      at: summary.at,
+    });
+  }
+  recentBuilds.value = list.sort((a, b) => b.at - a.at).slice(0, RECENT_LIMIT);
+}
+
+/** 清掉本浏览器里的构建记录。服务器上的结果不受影响，到期自己会删。 */
+export function clearRecentBuilds(): void {
+  try {
+    localStorage.removeItem(SUMMARY_KEY);
+  } catch {
+    // 存储不可用时本来也没有记录。
+  }
+  recentBuilds.value = [];
 }
 
 function summaryKey(kind: BackendKind, hash: string): string {
@@ -147,8 +232,7 @@ export function parseLocationHash(hash: string): { kind: BackendKind; hash: stri
 }
 
 function buildAddress(): string {
-  const at = build.kind === 'github' && build.repo ? `${build.repo.owner}/${build.repo.repo}/` : '';
-  return `#/build/${build.kind}/${at}${build.hash}`;
+  return addressOf(build.kind, build.hash, build.repo);
 }
 
 function sameRepo(a: BuildRepo | null, b: BuildRepo | null): boolean {
@@ -237,6 +321,8 @@ async function tick(gen: number, failures: number): Promise<void> {
     if (gen !== generation) return;
     if (error instanceof ApiError && error.status === 404) {
       build.phase = 'notfound';
+      // 结果已经不在了：别再把它列在「最近的构建」里。
+      forgetSummary(summaryKey(build.kind, build.hash));
       return;
     }
     // GitHub 不认这个令牌：重试也没用，要用户重新连接。（访问太频繁是 429，不在此列。）
@@ -279,6 +365,8 @@ export async function submitBuild(request: BuildRequest): Promise<void> {
     passwordSet: !!form.password,
     deviceTitle: form.device?.title ?? '',
     at: Date.now(),
+    version: form.version,
+    ...(target.kind === 'github' ? { repo: { owner: target.owner, repo: target.repo } } : {}),
   };
   // 人机验证的令牌只能用一次：不管这次提交结果如何，用过就换新的。
   const captcha = target.kind === 'self' ? captchaToken.value : '';

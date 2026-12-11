@@ -360,6 +360,75 @@ describe('self-hosted build', () => {
   });
 });
 
+describe('recent builds', () => {
+  const HOUR = 3_600_000;
+  const store = (entries: Record<string, unknown>): void => localStorage.setItem('fwgen.builds', JSON.stringify(entries));
+  const entry = (at: number, extra: Record<string, unknown> = {}) => ({ lanIp: '', passwordSet: false, deviceTitle: 'Router', at, ...extra });
+
+  it('lists a build once it is submitted, with its address', async () => {
+    server.on('POST', '/api/v1/build', () => ({ status: 200, body: done }));
+    state.form.device = { id: 'generic', target: 'x86/64', title: 'Generic x86/64' };
+    await build.submitBuild(request);
+    expect(build.recentBuilds.value).toHaveLength(1);
+    expect(build.recentBuilds.value[0]).toMatchObject({
+      kind: 'self',
+      hash: HASH,
+      address: `#/build/self/${HASH}`,
+      deviceTitle: 'Generic x86/64',
+      version: state.form.version,
+    });
+  });
+
+  it('shows the newest first, at most five, and only while the result is likely still there', () => {
+    const now = Date.parse('2026-12-11T12:00:00Z');
+    const entries: Record<string, unknown> = {};
+    for (let i = 0; i < 7; i++) entries[`self:${String(i).repeat(16)}`] = entry(now - i * HOUR);
+    // 站点保留 24 小时：一天半以前的自建构建不列；GitHub 上的留一周。
+    entries['self:' + 'a'.repeat(16)] = entry(now - 36 * HOUR);
+    entries['asu:' + 'b'.repeat(16)] = entry(now - 36 * HOUR);
+    entries['github:' + 'c'.repeat(16)] = entry(now - 0.5 * HOUR, { repo: { owner: 'alice', repo: 'fw' }, version: '25.12.2' });
+    entries['github:' + 'd'.repeat(16)] = entry(now - 8 * 24 * HOUR, { repo: { owner: 'alice', repo: 'fw' } });
+    store(entries);
+    build.loadRecentBuilds(now);
+    const list = build.recentBuilds.value;
+    expect(list.map((item) => item.hash[0])).toEqual(['0', 'c', '1', '2', '3']);
+    expect(list[1]).toMatchObject({ kind: 'github', address: `#/build/github/alice/fw/${'c'.repeat(16)}`, version: '25.12.2' });
+  });
+
+  it('ignores stored entries that do not make a valid address', () => {
+    const now = Date.now();
+    store({
+      ['self:' + 'a'.repeat(16)]: entry(now),
+      'self:<script>': entry(now),
+      'ftp:abcdef0123456789': entry(now),
+      ['github:' + 'e'.repeat(16)]: entry(now, { repo: { owner: '../x', repo: 'y' } }),
+      ['self:' + 'f'.repeat(16)]: 'not an object',
+      ['self:' + '9'.repeat(16)]: entry(now + 10 * HOUR),
+    });
+    build.loadRecentBuilds(now);
+    expect(build.recentBuilds.value.map((item) => item.hash)).toEqual(['a'.repeat(16)]);
+  });
+
+  it('drops a build that the server no longer has', async () => {
+    store({ [`self:${HASH}`]: entry(Date.now()) });
+    build.loadRecentBuilds();
+    expect(build.recentBuilds.value).toHaveLength(1);
+    build.resumeBuild('self', HASH);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(build.build.phase).toBe('notfound');
+    expect(build.recentBuilds.value).toEqual([]);
+    expect(localStorage.getItem('fwgen.builds')).toBe('{}');
+  });
+
+  it('can be cleared', () => {
+    store({ [`self:${HASH}`]: entry(Date.now()) });
+    build.loadRecentBuilds();
+    build.clearRecentBuilds();
+    expect(build.recentBuilds.value).toEqual([]);
+    expect(localStorage.getItem('fwgen.builds')).toBeNull();
+  });
+});
+
 describe('official ASU build', () => {
   beforeEach(async () => {
     state.form.backend = 'asu';

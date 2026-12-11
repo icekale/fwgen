@@ -994,6 +994,30 @@ textarea[aria-invalid='true'] {
   flex: 1;
 }
 
+.recent-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+}
+
+.recent-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+}
+
+.recent-list a {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.recent-list .muted {
+  font-size: 13px;
+}
+
 .spinner {
   width: 18px;
   height: 18px;
