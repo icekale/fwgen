@@ -276,4 +276,12 @@ for step in prepare manifest image publish; do bash web/src/github/build.sh $ste
 
 `request.json` 是一份构建请求，格式同 `POST /api/v1/build` 的请求体。`FWGEN_DRY_RUN` 让最后一步不去发布 Release。
 
+在真的 GitHub 上走一遍（会在令牌所属账号下建私有仓库 `fwgen-builder`，跑两次构建，消耗几分钟 Actions 额度）：
+
+```sh
+cd web && FWGEN_GITHUB_TOKEN=$(gh auth token) npx vitest run test/github.live.test.ts
+```
+
+不给令牌时这个测试自动跳过。
+
 `.github/workflows/ci.yml` 在每次推送时跑类型检查、两边的测试和 Docker 镜像构建。

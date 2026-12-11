@@ -302,6 +302,24 @@ describe('githubBuildStatus', () => {
       log_url: result.log_url,
     });
 
+    // 作业没能启动时（比如账号的 Actions 额度用完），用 GitHub 自己给的原因。
+    jobs([]);
+    server.on('GET', `${REPO}/check-runs/900/annotations`, () => ({
+      body: [{ title: '', annotation_level: 'failure', message: 'The job was not started because your spending limit needs to be increased.' }],
+    }));
+    expect(await githubBuildStatus(TARGET, ID)).toMatchObject({
+      status: 500,
+      detail: 'GitHub: The job was not started because your spending limit needs to be increased.',
+    });
+    jobs([
+      { name: 'Prepare ImageBuilder', status: 'completed', conclusion: 'success' },
+      { name: 'Check packages', status: 'completed', conclusion: 'failure' },
+    ]);
+    server.on('GET', `${REPO}/check-runs/900/annotations`, () => ({
+      body: [{ title: '', annotation_level: 'failure', message: 'Process completed with exit code 1.' }],
+    }));
+    expect(await githubBuildStatus(TARGET, ID)).toMatchObject({ status: 500, detail: 'The step "Check packages" failed' });
+
     // 拿不到说明时（令牌没有这项权限），至少说出是哪一步。
     server.on('GET', `${REPO}/check-runs/900/annotations`, () => ({ status: 403, body: { message: 'no' } }));
     expect(await githubBuildStatus(TARGET, ID)).toMatchObject({ status: 500, detail: 'The step "Check packages" failed' });

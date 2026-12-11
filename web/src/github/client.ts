@@ -260,12 +260,23 @@ async function firstJob(target: GithubTarget, runId: number): Promise<Job | null
   };
 }
 
-/** 流程里用 `::error title=fwgen::` 报出的失败原因。拿不到（令牌没有权限等）时为空串。 */
+/**
+ * 一次失败的原因：流程里用 `::error title=fwgen::` 报出的说明；没有的话，用 GitHub 自己给这个作业
+ * 标的错误（比如账号额度用完、作业没能启动）。拿不到（令牌没有权限等）时为空串。
+ */
 async function failureReason(target: GithubTarget, jobId: number): Promise<string> {
   const res = await call(target.token, 'GET', `${repoPath(target)}/check-runs/${jobId}/annotations`);
   if (res.status !== 200 || !Array.isArray(res.json)) return '';
-  const own = res.json.filter(isRecord).filter((note) => note.title === 'fwgen' && typeof note.message === 'string');
-  return own.map((note) => String(note.message)).join('\n');
+  const notes = res.json.filter(isRecord).filter((note) => typeof note.message === 'string' && note.message);
+  const own = notes.filter((note) => note.title === 'fwgen');
+  if (own.length) return own.map((note) => String(note.message)).join('\n');
+  return notes
+    .filter((note) => note.annotation_level === 'failure')
+    .map((note) => String(note.message))
+    // 每个失败的步骤都会带上这一句，它什么也没说明。
+    .filter((text) => !/^Process completed with exit code \d+\.?$/.test(text))
+    .map((text) => `GitHub: ${text}`)
+    .join('\n');
 }
 
 /** 从 Release 的说明里取出流程写进去的结果数据。 */
