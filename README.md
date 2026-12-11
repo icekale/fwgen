@@ -38,13 +38,15 @@
 
 ## 快速开始
 
-需要一台装了 Docker 和 Docker Compose 的 Linux 服务器，建议至少 2 核、4 GB 内存、40 GB 磁盘。
+需要一台装了 Docker 和 Docker Compose 的 x86-64 Linux 服务器，建议至少 2 核、4 GB 内存、40 GB 磁盘
+（2 核 2 GB 也能跑，见部署文档）。
 
 ```sh
 git clone https://github.com/icekale/fwgen.git
 cd fwgen
 cp .env.example .env      # 按注释修改
-docker compose up -d --build
+docker compose pull       # 拉取现成的镜像
+docker compose up -d
 ```
 
 服务只监听本机的 `127.0.0.1:8787`，对外访问要在前面放一个带 HTTPS 的反向代理。
@@ -83,8 +85,8 @@ docker compose up -d --build
 
 ## 现状
 
-版本 0.1.0。构建流程在 x86/64 上用真实的 ImageBuilder 验证过；带 AppArmor 的宿主机（Ubuntu、Debian）上的
-Docker 部署还没有验证，见[部署与运维](docs/deploy.md#构建隔离)。
+版本 0.1.0。Docker 部署在 Debian 13（AppArmor 开启）上实际验证过：沙箱开启，完整构建了 x86/64 固件。
+Ubuntu 宿主机还没有验证，见[部署与运维](docs/deploy.md#构建隔离)。
 
 本项目与 ImmortalWrt、OpenWrt 官方没有隶属关系。刷机有风险，刷入前请确认固件与设备型号相符，并留好恢复手段。
 

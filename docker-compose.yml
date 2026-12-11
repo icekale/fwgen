@@ -19,11 +19,16 @@ services:
     # that sandbox takes a few system calls Docker blocks by default, and mounts that
     # Docker's AppArmor profile denies:
     #  - the seccomp profile is Docker's default plus exactly those calls;
-    #  - AppArmor confinement is lifted for this container.
-    # The server itself still runs as an unprivileged user with no capabilities.
+    #  - AppArmor confinement is lifted for this container;
+    #  - Docker does not cover parts of /proc for this container. The sandbox gives
+    #    each build a /proc of its own, and the kernel refuses that ("Can't mount
+    #    proc on /proc") while the container's own /proc is partly hidden.
+    # The server itself still runs as an unprivileged user with no capabilities, so
+    # the files Docker would have hidden stay out of its reach all the same.
     security_opt:
       - seccomp=./docker/seccomp.json
       - apparmor=unconfined
+      - systempaths=unconfined
     cap_drop:
       - ALL
     # A build must not be able to take the whole machine down.

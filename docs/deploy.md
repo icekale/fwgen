@@ -8,8 +8,15 @@
 
 ```sh
 cp .env.example .env      # 按注释修改
-docker compose up -d --build
+docker compose pull       # 拉取现成的镜像
+docker compose up -d
 ```
+
+这样用的是 CI 发布的现成镜像 `ghcr.io/icekale/fwgen:latest`（main 分支每次通过测试后更新）。
+想用自己改过的代码，把最后两行换成 `docker compose up -d --build`，在服务器上从源码构建。
+以后升级：`git pull && docker compose pull && docker compose up -d`。
+
+服务器必须是 x86-64 的：ImmortalWrt 的 ImageBuilder 只有 x86-64 版本，ARM 服务器跑不了。
 
 服务只监听本机的 `127.0.0.1:8787`，对外访问需要在前面放一个带 HTTPS 的反向代理。以 Caddy 为例：
 
@@ -18,6 +25,10 @@ fw.example.com {
     reverse_proxy 127.0.0.1:8787
 }
 ```
+
+8787 已被别的服务占用时，在 `.env` 里改 `FWGEN_HOST_PORT`。机器比较小、还跑着别的服务时，用 `FWGEN_MEM_LIMIT`
+限制容器的内存，并把 `FWGEN_CONCURRENCY` 设为 1。实测在 2 核、2 GB 内存的机器上可以这样运行：
+第一次构建 x86/64 用了 5 分半钟（含下载 ImageBuilder），数据目录占用约 300 MB，镜像本身约 1 GB。
 
 上线前要确认的几项：
 
@@ -51,12 +62,16 @@ fw.example.com {
 沙箱不隔离网络：构建要下载软件包，所以也能访问服务器能访问的内网地址。部署在云上时，
 建议在主机防火墙里禁止容器访问云厂商的元数据地址（`169.254.169.254`）。
 
-在 Docker 里创建沙箱需要几个默认被禁止的系统调用，`docker-compose.yml` 为此做了两件事：
+在 Docker 里创建沙箱需要几样默认被禁止的东西，`docker-compose.yml` 为此做了三件事：
 
 - 用 `docker/seccomp.json` 代替默认的 seccomp 配置。它是 Docker 默认配置加上创建命名空间和挂载所需的那几个调用。
 - 对这个容器关闭 AppArmor 限制（Docker 默认的 AppArmor 配置禁止挂载）。
+- 让 Docker 不遮盖这个容器的 `/proc`（`systempaths=unconfined`）。沙箱要给每次构建一个独立的 `/proc`，
+  而容器自己的 `/proc` 被部分遮盖时，内核不允许这样做，服务会启动失败并报
+  `Can't mount proc on /proc: Operation not permitted`。
 
-容器里的服务仍然以普通用户运行，没有任何特权能力。
+容器里的服务仍然以普通用户运行，没有任何特权能力，所以 Docker 原本遮盖的那些内核文件
+（`/proc/kcore`、`/proc/sysrq-trigger`、`/proc/sys` 等）它照样读不了、写不了。
 
 沙箱依赖宿主机允许「非特权用户命名空间」。Ubuntu 23.10 及以后的宿主机默认限制它，需要先放开：
 
@@ -65,8 +80,10 @@ echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/6
 sudo sysctl --system
 ```
 
-沙箱起不来时服务会拒绝启动，并在日志里说明原因。这套配置在没有 AppArmor 的 Docker 主机上验证过；
-带 AppArmor 的主机（Ubuntu、Debian）上还没有验证。
+沙箱起不来时服务会拒绝启动，并在日志里说明原因。
+
+这套配置实际验证过的环境：Debian 13（内核 6.12，AppArmor 开启）上的 Docker 29，沙箱开启，完整构建了一个 x86/64 固件。
+Ubuntu 宿主机还没有验证，上面那条 sysctl 是按 Ubuntu 的文档写的。
 
 不用 Docker 时需要自己安装 bubblewrap 0.11 或更新的版本（Ubuntu 24.04 自带的是 0.9，要从源码编译，
 做法见 `Dockerfile`）。`FWGEN_SANDBOX=off` 可以关掉沙箱，只适合开发：这时每次构建要完整复制一份

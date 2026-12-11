@@ -55,15 +55,24 @@ jobs:
           --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
           --label "org.opencontainers.image.revision=${{ github.sha }}"
           .
-      # The image must start and report healthy.
-      - name: Start without the sandbox
+      # The image must start the way the documentation deploys it: with docker compose and
+      # the build sandbox on. The server refuses to start when the sandbox does not work,
+      # so reaching "healthy" shows that the security options in docker-compose.yml suffice.
+      - name: Start with docker compose, sandbox on
         run: |
-          docker run -d --name fwgen -e FWGEN_SANDBOX=off -p 127.0.0.1:8787:8787 fwgen:ci
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:8787/healthz && exit 0
+          # Ubuntu restricts unprivileged user namespaces; docs/deploy.md has the same line.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cp .env.example .env
+          docker tag fwgen:ci ghcr.io/icekale/fwgen:latest
+          docker compose up -d --no-build
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:8787/healthz; then
+              curl -fsS http://127.0.0.1:8787/api/v1/overview | grep -q '"sandbox":true'
+              exit 0
+            fi
             sleep 2
           done
-          docker logs fwgen
+          docker compose logs
           exit 1
       # Every push to main publishes the image, so a server can pull it instead of building it.
       - name: Publish to the GitHub container registry
