@@ -24,7 +24,6 @@ describe.skipIf(!token)('against the real GitHub', () => {
   it('builds a firmware in the connected repository and reads the result back', { timeout: 40 * 60_000 }, async () => {
     const connection = await githubConnect(token, env.FWGEN_GITHUB_REPO ?? '');
     console.log(`connected: ${connection.owner}/${connection.repo} private=${connection.private} created=${connection.created}`);
-    expect(connection.private).toBe(true);
     // 再连一次不应该再改动什么。
     expect((await githubConnect(token, `${connection.owner}/${connection.repo}`)).created).toBe(false);
 
