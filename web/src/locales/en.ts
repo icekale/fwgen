@@ -22,6 +22,22 @@ const en: Record<keyof typeof zh, string> = {
 
   'lang.label': 'Language',
 
+  'nav.label': 'Steps',
+  'nav.device': 'Device',
+  'nav.packages': 'Packages',
+  'nav.system': 'System',
+  'nav.image': 'Image',
+  'nav.advanced': 'Advanced',
+  'nav.next': 'Next',
+  'nav.deviceNone': 'Not chosen yet',
+  'nav.unchanged': 'Defaults',
+  'nav.pkgSummary': '{add} added, {remove} removed',
+  'nav.sysCount': '{count} set',
+  'nav.script': 'Custom script',
+  'nav.files': 'File package',
+  'nav.advancedHint': 'Script, import and export',
+  'nav.errors': '{count} to fix',
+
   'token.button': 'Access token',
   'token.title': 'Access token',
   'token.desc':
@@ -63,6 +79,14 @@ const en: Record<keyof typeof zh, string> = {
   'pkg.removedCount': '{count} removed',
   'pkg.restore': 'Restore all',
   'pkg.common': 'Popular add-ons',
+  'pkg.search': 'Search add-ons by name or package',
+  'pkg.groups': 'Add-on categories',
+  'pkg.found': '{count} add-ons found',
+  'pkg.noMatch':
+    'No common add-on matches. Any other package in the feeds can be typed under "Custom packages" below.',
+  'pkg.picked': 'Selected add-ons',
+  'pkg.clear': 'Clear all',
+  'pkg.remove': 'Remove {name}',
   'pkg.commonHint': 'Click to add. Only add-ons available for this device are listed.',
   'pkg.proxy': 'Proxy add-ons',
   'pkg.extra': 'Third-party software',
@@ -91,6 +115,9 @@ const en: Record<keyof typeof zh, string> = {
   'cat.wifi': 'Wireless',
 
   'sys.section': 'System options',
+  'sys.groupBasic': 'Admin access and host',
+  'sys.groupWan': 'Internet',
+  'sys.groupWifi': 'Wireless',
   'sys.sectionHint': 'Options left empty keep the firmware defaults.',
   'sys.lanIp': 'LAN address',
   'sys.netmask': 'Netmask',
@@ -178,7 +205,7 @@ const en: Record<keyof typeof zh, string> = {
 
   'build.submit': 'Build firmware',
   'build.submitting': 'Submitting…',
-  'build.reset': 'Reset',
+  'build.reset': 'Reset all options',
   'build.resetConfirm': 'Clear every option you have filled in?',
   'build.summary': '{add} packages added, {remove} removed',
   'build.remember': 'Settings are saved in this browser automatically (passwords excluded).',

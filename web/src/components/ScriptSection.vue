@@ -9,7 +9,7 @@ const length = computed(() => scriptLength(fullScript.value));
 
 <template>
   <section class="card">
-    <details class="fold">
+    <details class="fold" open>
       <summary>
         <h2>{{ t('script.section') }}</h2>
         <span class="badge" :class="{ danger: !!fieldErrors.defaults }">

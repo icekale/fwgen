@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { build, syncFromLocation } from './build';
 import BuildView from './components/BuildView.vue';
-import CaptchaBox from './components/CaptchaBox.vue';
 import ConfigTools from './components/ConfigTools.vue';
 import DeviceSearch from './components/DeviceSearch.vue';
 import FilesUpload from './components/FilesUpload.vue';
@@ -10,16 +9,18 @@ import ImageOptions from './components/ImageOptions.vue';
 import ImportNotice from './components/ImportNotice.vue';
 import PackageSection from './components/PackageSection.vue';
 import ScriptSection from './components/ScriptSection.vue';
+import StepNav from './components/StepNav.vue';
 import SubmitBar from './components/SubmitBar.vue';
 import SystemOptions from './components/SystemOptions.vue';
 import TokenDialog from './components/TokenDialog.vue';
 import { LOCALES, locale, setLocale, t, type Locale } from './i18n';
+import { currentTab, deviceReady, goTab, hasImageTab } from './nav';
 import {
   asuError,
   asuLoading,
-  captchaConfig,
   consumeShareHash,
   form,
+  imported,
   isSelf,
   loadAsuOverview,
   loadDeviceInfo,
@@ -28,10 +29,6 @@ import {
   overview,
   overviewError,
   overviewLoading,
-  pkgIndex,
-  profiles,
-  showImageOptions,
-  targetProfile,
   token,
 } from './state';
 
@@ -46,7 +43,6 @@ const notice = computed(() => overview.value?.site?.notice ?? '');
 
 /** 表单页还是构建页。提交中（还没拿到 hash）仍停留在表单页。 */
 const showBuild = computed(() => build.phase !== 'idle' && build.phase !== 'submitting');
-const deviceReady = computed(() => !!form.device && !!profiles.value && !!pkgIndex.value && !!targetProfile.value);
 
 watch(siteTitle, (title) => (document.title = title), { immediate: true });
 
@@ -85,8 +81,13 @@ onBeforeUnmount(() => {
   window.removeEventListener('hashchange', onHashChange);
 });
 
-// 切换视图后回到页面顶部。
-watch(showBuild, () => window.scrollTo({ top: 0 }));
+// 切换视图或分区后回到页面顶部。
+watch([showBuild, currentTab], () => window.scrollTo({ top: 0 }));
+
+// 套用了一份配置（分享链接或文件）：从第一个分区开始看。
+watch(imported, (notice) => {
+  if (notice && !notice.failed) goTab('device');
+});
 </script>
 
 <template>
@@ -158,20 +159,36 @@ watch(showBuild, () => window.scrollTo({ top: 0 }));
 
       <ImportNotice />
 
-      <DeviceSearch />
+      <div class="workspace">
+        <StepNav />
 
-      <template v-if="deviceReady">
-        <PackageSection />
-        <SystemOptions />
-        <ImageOptions v-if="showImageOptions" />
-        <ScriptSection />
-        <FilesUpload v-if="isSelf" />
-      </template>
-      <ConfigTools />
-      <template v-if="deviceReady">
-        <CaptchaBox v-if="captchaConfig" />
-        <SubmitBar @token="tokenOpen = true" />
-      </template>
+        <!-- 各分区都留在页面里，只显示当前的一个：切换时填了一半的内容和展开状态不会丢。 -->
+        <div class="panels">
+          <div v-show="currentTab === 'device'" class="panel">
+            <DeviceSearch />
+          </div>
+          <template v-if="deviceReady">
+            <div v-show="currentTab === 'packages'" class="panel">
+              <PackageSection />
+            </div>
+            <div v-show="currentTab === 'system'" class="panel">
+              <SystemOptions />
+            </div>
+            <div v-if="hasImageTab" v-show="currentTab === 'image'" class="panel">
+              <ImageOptions />
+            </div>
+          </template>
+          <div v-show="currentTab === 'advanced'" class="panel">
+            <template v-if="deviceReady">
+              <ScriptSection />
+              <FilesUpload v-if="isSelf" />
+            </template>
+            <ConfigTools />
+          </div>
+
+          <SubmitBar v-if="deviceReady" @token="tokenOpen = true" />
+        </div>
+      </div>
     </template>
   </main>
 

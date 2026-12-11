@@ -125,7 +125,7 @@ a {
 }
 
 .topbar-inner {
-  max-width: 1040px;
+  max-width: 1140px;
   margin: 0 auto;
   padding: 14px 20px;
   display: flex;
@@ -181,7 +181,7 @@ a {
 }
 
 .page {
-  max-width: 1040px;
+  max-width: 1140px;
   margin: 0 auto;
   padding: 20px;
   display: flex;
@@ -190,7 +190,7 @@ a {
 }
 
 .footer {
-  max-width: 1040px;
+  max-width: 1140px;
   margin: 0 auto;
   padding: 8px 20px 32px;
   color: var(--muted);
@@ -945,6 +945,22 @@ textarea[aria-invalid='true'] {
   font-weight: 600;
 }
 
+.captcha {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Once verified the widget steps out of the way, but stays in the page: it renews the
+   token by itself, and comes back when that needs the visitor. */
+.captcha.solved {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
 .captcha-box:empty {
   display: none;
 }
@@ -954,11 +970,6 @@ textarea[aria-invalid='true'] {
   max-width: 100%;
   overflow-x: auto;
   min-height: 65px;
-}
-
-.captcha-ok {
-  color: var(--ok);
-  font-size: 13px;
 }
 
 .check.blocked {
@@ -1176,6 +1187,242 @@ textarea[aria-invalid='true'] {
   color: var(--danger);
 }
 
+/* ------------------------------------------------------------ steps */
+
+.workspace {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.steps {
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.step:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.step:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.step.on {
+  background: var(--accent-soft);
+}
+
+.step-mark {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.step.done .step-mark {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.step.on .step-mark {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.step.bad .step-mark {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--surface);
+}
+
+.step-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.step-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.step-sub {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.step.bad .step-sub {
+  color: var(--danger);
+}
+
+.panels,
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.btn.next .next-name::before {
+  content: '·';
+  margin: 0 5px;
+  opacity: 0.6;
+}
+
+.btn.next .next-name {
+  font-weight: 400;
+}
+
+.config-actions .reset {
+  margin-left: auto;
+}
+
+/* The picker inside the packages step: one category at a time, or a search over all. */
+
+.pkg-search {
+  flex: 1;
+  min-width: 180px;
+  max-width: 320px;
+  margin-left: auto;
+}
+
+.pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pill:hover {
+  border-color: var(--accent);
+}
+
+.pill.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.pill-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.pill.on .pill-count {
+  background: var(--accent-text);
+  color: var(--accent);
+}
+
+.chip.picked {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
+.chip.picked span {
+  color: var(--muted);
+}
+
+/* Narrower than a laptop: the steps become a row that stays at the top of the screen. */
+@media (max-width: 860px) {
+  html {
+    scroll-padding-top: 60px;
+  }
+
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .steps {
+    top: 0;
+    z-index: 15;
+    flex-direction: row;
+    gap: 4px;
+    margin: -8px -20px 0;
+    padding: 6px 20px;
+    border-width: 0 0 1px;
+    border-radius: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .steps::-webkit-scrollbar {
+    display: none;
+  }
+
+  .step {
+    flex: none;
+    gap: 6px;
+    padding: 6px 10px 6px 6px;
+  }
+
+  .step-sub {
+    display: none;
+  }
+
+  .step-mark {
+    width: 20px;
+    height: 20px;
+    font-size: 11px;
+  }
+}
+
 /* ------------------------------------------------------------ small screens */
 
 @media (max-width: 640px) {
@@ -1195,6 +1442,22 @@ textarea[aria-invalid='true'] {
 
   .device-grid {
     grid-template-columns: 1fr;
+  }
+
+  .steps {
+    margin-left: -12px;
+    margin-right: -12px;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .pkg-search {
+    flex-basis: 100%;
+    max-width: none;
+  }
+
+  .config-actions .reset {
+    margin-left: 0;
   }
 
   .brand p {
@@ -1225,6 +1488,19 @@ textarea[aria-invalid='true'] {
     scroll-padding-bottom: 110px;
   }
 
+  /* All the steps fit across a phone once the numbers go; a step with problems keeps its mark. */
+  .step {
+    padding: 6px 10px;
+  }
+
+  .step-mark {
+    display: none;
+  }
+
+  .step.bad .step-mark {
+    display: grid;
+  }
+
   .submit {
     padding: 8px 12px;
     gap: 6px;
@@ -1246,7 +1522,8 @@ textarea[aria-invalid='true'] {
     line-height: 1.3;
   }
 
-  .submit-info small {
+  .submit-info small,
+  .btn.next .next-name {
     display: none;
   }
 

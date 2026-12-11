@@ -4,7 +4,8 @@ import { computed, ref, watch } from 'vue';
 import { copyText } from '../clipboard';
 import { t } from '../i18n';
 import { MAX_LINK_LENGTH, configFileName, exportConfig, parseConfigText, shareHash } from '../share';
-import { applyConfig, form } from '../state';
+import { goTab } from '../nav';
+import { applyConfig, form, resetForm } from '../state';
 
 /** 导入文件的大小上限：正常的配置文件只有几 KB。 */
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -63,7 +64,8 @@ async function onFile(event: Event): Promise<void> {
     return;
   }
   applyConfig(fields, 'file');
-  // 提示显示在页面顶部，导入的内容也从那里开始看。
+  // 提示显示在页面顶部，导入的内容也从第一个分区开始看。
+  goTab('device');
   window.scrollTo({ top: 0 });
 }
 
@@ -81,6 +83,10 @@ async function share(): Promise<void> {
   linkNote.value = (await copyText(url)) ? 'copied' : 'copyFailed';
 }
 
+function reset(): void {
+  if (window.confirm(t('build.resetConfirm'))) resetForm();
+}
+
 function selectAll(event: Event): void {
   (event.target as HTMLInputElement).select();
 }
@@ -88,48 +94,44 @@ function selectAll(event: Event): void {
 
 <template>
   <section class="card">
-    <details class="fold">
-      <summary>
-        <h2>{{ t('config.section') }}</h2>
-      </summary>
+    <h2>{{ t('config.section') }}</h2>
+    <p class="hint">{{ t('config.hint') }}</p>
 
-      <p class="hint">{{ t('config.hint') }}</p>
+    <div class="config-actions">
+      <button type="button" class="btn" @click="exportFile">{{ t('config.export') }}</button>
+      <input
+        ref="fileInput"
+        class="visually-hidden"
+        type="file"
+        accept=".json,application/json"
+        tabindex="-1"
+        @change="onFile"
+      />
+      <button type="button" class="btn" @click="fileInput?.click()">{{ t('config.import') }}</button>
+      <button type="button" class="btn" @click="share">{{ t('config.share') }}</button>
+      <button type="button" class="btn ghost reset" @click="reset">{{ t('build.reset') }}</button>
+    </div>
 
-      <div class="config-actions">
-        <button type="button" class="btn" @click="exportFile">{{ t('config.export') }}</button>
-        <input
-          ref="fileInput"
-          class="visually-hidden"
-          type="file"
-          accept=".json,application/json"
-          tabindex="-1"
-          @change="onFile"
-        />
-        <button type="button" class="btn" @click="fileInput?.click()">{{ t('config.import') }}</button>
-        <button type="button" class="btn" @click="share">{{ t('config.share') }}</button>
-      </div>
+    <p v-if="fileError" class="field-error" role="alert">
+      {{ t(fileError === 'badFile' ? 'config.badFile' : 'config.fileTooLarge') }}
+    </p>
 
-      <p v-if="fileError" class="field-error" role="alert">
-        {{ t(fileError === 'badFile' ? 'config.badFile' : 'config.fileTooLarge') }}
+    <label v-if="hasScript" class="check">
+      <input v-model="withScript" type="checkbox" />
+      <span>
+        {{ t('config.shareScript') }}
+        <small>{{ t('config.shareScriptHint') }}</small>
+      </span>
+    </label>
+
+    <p v-if="tooLong" class="field-error" role="alert">{{ t('config.tooLong', { length: tooLong }) }}</p>
+
+    <div v-if="link" class="field">
+      <label class="field-label" for="share-link">{{ t('config.link') }}</label>
+      <input id="share-link" type="text" readonly :value="link" spellcheck="false" @focus="selectAll" />
+      <p class="field-hint" role="status">
+        {{ t(linkNote === 'copied' ? 'config.copied' : 'config.copyFailed') }}
       </p>
-
-      <label v-if="hasScript" class="check">
-        <input v-model="withScript" type="checkbox" />
-        <span>
-          {{ t('config.shareScript') }}
-          <small>{{ t('config.shareScriptHint') }}</small>
-        </span>
-      </label>
-
-      <p v-if="tooLong" class="field-error" role="alert">{{ t('config.tooLong', { length: tooLong }) }}</p>
-
-      <div v-if="link" class="field">
-        <label class="field-label" for="share-link">{{ t('config.link') }}</label>
-        <input id="share-link" type="text" readonly :value="link" spellcheck="false" @focus="selectAll" />
-        <p class="field-hint" role="status">
-          {{ t(linkNote === 'copied' ? 'config.copied' : 'config.copyFailed') }}
-        </p>
-      </div>
-    </details>
+    </div>
   </section>
 </template>

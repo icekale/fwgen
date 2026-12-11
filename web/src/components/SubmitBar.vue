@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { build, submitBuild } from '../build';
+import { captchaStatus } from '../captcha';
 import { t } from '../i18n';
-import { blockers, buildRequest, canSubmit, requestPackages, resetForm } from '../state';
+import { goTab, nextTab, tabOfBlocker } from '../nav';
+import { blockers, buildRequest, canSubmit, captchaConfig, requestPackages } from '../state';
+import CaptchaBox from './CaptchaBox.vue';
 
 const emit = defineEmits<{ token: [] }>();
 
@@ -12,6 +15,11 @@ const counts = computed(() => {
 });
 
 const submitting = computed(() => build.phase === 'submitting');
+
+/** 每个问题连同它所在的分区，点一下就能过去改。 */
+const problems = computed(() =>
+  blockers.value.map((blocker) => ({ ...blocker, tab: tabOfBlocker(blocker.key) })),
+);
 
 // 小屏幕上问题列表默认收起，只占一行；点开才展开。
 const blockersOpen = ref(true);
@@ -52,22 +60,25 @@ async function submit(): Promise<void> {
   if (!canSubmit.value || !buildRequest.value || submitting.value) return;
   await submitBuild(buildRequest.value);
 }
-
-function reset(): void {
-  if (window.confirm(t('build.resetConfirm'))) resetForm();
-}
 </script>
 
 <template>
   <section class="card submit">
-    <div v-if="blockers.length" role="status">
+    <CaptchaBox v-if="captchaConfig" />
+
+    <div v-if="problems.length" role="status">
       <details class="blockers" :open="blockersOpen" @toggle="onToggle">
         <summary>
           {{ t('err.fix') }}
-          <span class="badge warn">{{ t('err.fixCount', { count: blockers.length }) }}</span>
+          <span class="badge warn">{{ t('err.fixCount', { count: problems.length }) }}</span>
         </summary>
         <ul>
-          <li v-for="(blocker, index) in blockers" :key="index">{{ t(blocker.key, blocker.params) }}</li>
+          <li v-for="(problem, index) in problems" :key="index">
+            <button v-if="problem.tab" type="button" class="link" @click="goTab(problem.tab)">
+              {{ t(problem.key, problem.params) }}
+            </button>
+            <template v-else>{{ t(problem.key, problem.params) }}</template>
+          </li>
         </ul>
       </details>
     </div>
@@ -87,10 +98,13 @@ function reset(): void {
     <div class="submit-row">
       <div class="submit-info">
         <strong>{{ t('build.summary', counts) }}</strong>
-        <small>{{ t('build.remember') }}</small>
+        <small>
+          {{ t('build.remember') }}
+          <template v-if="captchaConfig && captchaStatus === 'solved'">{{ t('captcha.solved') }}</template>
+        </small>
       </div>
-      <button type="button" class="btn ghost" :disabled="submitting" @click="reset">
-        {{ t('build.reset') }}
+      <button v-if="nextTab" type="button" class="btn next" :disabled="submitting" @click="goTab(nextTab.id)">
+        {{ t('nav.next') }}<span class="next-name">{{ t(nextTab.label) }}</span>
       </button>
       <button type="button" class="btn primary large" :disabled="!canSubmit || submitting" @click="submit">
         {{ submitting ? t('build.submitting') : t('build.submit') }}

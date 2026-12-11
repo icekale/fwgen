@@ -1,5 +1,6 @@
 <script setup lang="ts">
-// 人机验证控件（Cloudflare Turnstile）。只在需要验证时挂载。
+// 人机验证控件（Cloudflare Turnstile）。只在需要验证时挂载，放在提交栏里；
+// 验证通过后收起，令牌过期要重新验证时再展开。
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { captchaStatus, mountCaptcha, unmountCaptcha } from '../captcha';
 import { locale, t } from '../i18n';
@@ -20,9 +21,11 @@ onBeforeUnmount(unmountCaptcha);
 </script>
 
 <template>
-  <section class="card captcha">
-    <h2>{{ t('captcha.section') }}</h2>
-    <p class="hint">{{ t('captcha.hint') }}</p>
+  <div class="captcha" :class="{ solved: captchaStatus === 'solved' }">
+    <p class="hint">
+      <strong>{{ t('captcha.section') }}</strong>
+      {{ t('captcha.hint') }}
+    </p>
     <div ref="box" class="captcha-box"></div>
     <p v-if="captchaStatus === 'loading'" class="muted" role="status">{{ t('captcha.loading') }}</p>
     <p v-else-if="captchaStatus === 'error'" class="field-error" role="alert">
@@ -30,6 +33,5 @@ onBeforeUnmount(unmountCaptcha);
       <button type="button" class="link" @click="mount">{{ t('captcha.retry') }}</button>
     </p>
     <p v-else-if="captchaStatus === 'expired'" class="field-warn" role="status">{{ t('captcha.expired') }}</p>
-    <p v-else-if="captchaStatus === 'solved'" class="captcha-ok" role="status">{{ t('captcha.solved') }}</p>
-  </section>
+  </div>
 </template>

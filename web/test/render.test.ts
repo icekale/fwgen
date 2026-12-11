@@ -16,12 +16,14 @@ import {
 type State = typeof import('../src/state');
 type Build = typeof import('../src/build');
 type I18n = typeof import('../src/i18n');
+type Nav = typeof import('../src/nav');
 
 const HASH = 'abcdef0123456789';
 
 let state: State;
 let build: Build;
 let i18n: I18n;
+let nav: Nav;
 let App: (typeof import('../src/App.vue'))['default'];
 
 async function render(): Promise<string> {
@@ -73,6 +75,7 @@ beforeEach(async () => {
   state = await import('../src/state');
   build = await import('../src/build');
   i18n = await import('../src/i18n');
+  nav = await import('../src/nav');
   App = (await import('../src/App.vue')).default;
 });
 
@@ -115,10 +118,10 @@ describe('form view', () => {
       'r38135-0c4cd0f9920a',
       '出厂软件包',
       'kmod-e1000',
-      '网页终端',
-      'luci-app-ttyd',
-      'PassWall',
-      'argon',
+      // 插件一次只列一个分类，默认是第一个。
+      'UPnP 端口自动映射',
+      '系统工具',
+      '代理插件',
       '后台地址',
       '根分区大小',
       '镜像选项',
@@ -134,6 +137,62 @@ describe('form view', () => {
     // 索引里没有的插件不显示。
     expect(html).not.toContain('luci-app-samba4');
     expect(html).not.toContain('请先修正以下问题');
+    // 别的分类的插件要切过去才列出来。
+    expect(html).not.toContain('luci-app-ttyd');
+  });
+
+  it('lists one add-on category at a time, or the matches of a search', async () => {
+    await withX86();
+    nav.pkgGroup.value = 'system';
+    let html = await render();
+    expect(html).toContain('网页终端');
+    expect(html).not.toContain('luci-app-upnp');
+
+    nav.pkgGroup.value = 'proxy';
+    expect(await render()).toContain('PassWall');
+    nav.pkgGroup.value = 'themes';
+    expect(await render()).toContain('luci-theme-argon');
+
+    // 搜索不看当前分类。
+    nav.pkgQuery.value = 'ttyd';
+    html = await render();
+    expect(html).toContain('网页终端');
+    expect(html).toContain('找到 1 个插件');
+    expect(html).not.toContain('luci-theme-argon');
+
+    nav.pkgQuery.value = 'no-such-addon';
+    expect(await render()).toContain('常用插件里没有匹配的');
+  });
+
+  it('shows what is selected in every category, with the count on its pill', async () => {
+    await withX86();
+    state.form.selected.push('luci-app-ttyd');
+    state.form.themes.push('luci-theme-argon');
+    const html = await render();
+    expect(html).toContain('已选插件');
+    expect(html).toContain('aria-label="取消 网页终端"');
+    expect(html).toMatch(/系统工具 <span class="pill-count">1<\/span>/);
+    // 勾了主题才出现默认主题的选择。
+    expect(html).toContain('id="default-theme"');
+  });
+
+  it('opens on the device step and marks the steps that need fixing', async () => {
+    await withX86();
+    let html = await render();
+    expect(html).toMatch(/<button type="button" class="on done step" aria-current="step">.*?机型/);
+    expect(html).not.toContain('处需要修正');
+
+    Object.assign(state.form, { hostname: 'bad host', imgBoot: [] });
+    nav.goTab('system');
+    html = await render();
+    expect(html).toMatch(/class="[^"]*\bon\b[^"]*\bbad\b[^"]*step"[^>]*aria-current="step"/);
+    expect(html.match(/1 处需要修正/g)).toHaveLength(2);
+    // 提交栏里的每个问题都能点过去。
+    expect(html).toMatch(/<li><button type="button" class="link">只能包含字母、数字和连字符/);
+    // 最后一个分区没有「下一步」。
+    expect(html).toContain('下一步');
+    nav.goTab('advanced');
+    expect(await render()).not.toContain('下一步');
   });
 
   it('reflects selections, the generated script and validation errors', async () => {
@@ -172,7 +231,9 @@ describe('form view', () => {
     await vi.waitFor(() => expect(state.asuOverview.value).toEqual(asuOverviewFixture));
     const html = await render();
     expect(html).toContain('官方 ASU 只支持官方源里的软件包');
-    expect(html).not.toContain('<h2>镜像选项</h2>');
+    // 根分区大小官方 ASU 也支持，其余镜像选项是自建后端的扩展。
+    expect(html).toContain('<h2>镜像选项</h2>');
+    expect(html).not.toContain('Legacy BIOS');
     expect(html).not.toContain('<h2>自定义文件包</h2>');
     expect(html).toContain('上限 4096 MB');
     expect(html).toContain('构建固件');
@@ -189,6 +250,7 @@ describe('form view', () => {
   it('renders in English', async () => {
     await withX86();
     i18n.locale.value = 'en';
+    nav.pkgGroup.value = 'system';
     const html = await render();
     expect(html).toContain('Build firmware');
     expect(html).toContain('Web terminal');
@@ -395,7 +457,7 @@ describe('additions', () => {
 
     state.overview.value = overviewFixture({ captcha: { provider: 'turnstile', site_key: 'k' } });
     let html = await render();
-    expect(html).toContain('<h2>人机验证</h2>');
+    expect(html).toContain('<strong>人机验证</strong>');
     expect(html).toContain('请先完成人机验证');
 
     state.overview.value = overviewFixture({ captcha: { provider: 'turnstile', site_key: 'k' }, trusted: true });

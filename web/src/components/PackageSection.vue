@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { CATEGORY_ORDER, themeName, type CatalogCategory, type CatalogItem } from '../catalog';
+import { themeName } from '../catalog';
 import { locale, t, type MessageKey } from '../i18n';
+import { pkgGroup, pkgQuery } from '../nav';
+import { buildGroups, pickedEntries, searchEntries, type PkgEntry, type PkgGroupId } from '../pkgview';
 import PackageInput from './PackageInput.vue';
 import {
   activeThemes,
@@ -15,6 +17,16 @@ import {
   pkgIndex,
   unknownCustom,
 } from '../state';
+
+const GROUP_LABELS: Partial<Record<PkgGroupId, MessageKey>> = {
+  proxy: 'pkg.proxy',
+  extra: 'pkg.extra',
+  themes: 'pkg.themes',
+};
+
+function groupLabel(id: PkgGroupId): string {
+  return t(GROUP_LABELS[id] ?? (`cat.${id}` as MessageKey));
+}
 
 function toggle(list: string[], name: string): void {
   const index = list.indexOf(name);
@@ -30,31 +42,46 @@ const removedCount = computed(
   () => defaultPackages.value.filter((name) => removed.value.has(name)).length,
 );
 
-const groups = computed(() => {
-  const byCategory = new Map<CatalogCategory, CatalogItem[]>();
-  for (const entry of availableCatalog.value) {
-    const items = byCategory.get(entry.category) ?? [];
-    items.push(entry);
-    byCategory.set(entry.category, items);
-  }
-  return CATEGORY_ORDER.filter((category) => byCategory.has(category)).map((category) => ({
-    category,
-    label: `cat.${category}` as MessageKey,
-    items: byCategory.get(category) ?? [],
-  }));
-});
-
-const selectedCount = computed(
-  () =>
-    availableCatalog.value.filter((entry) => selected.value.has(entry.name)).length +
-    availableProxies.value.filter((entry) => selected.value.has(entry.name)).length,
+const groups = computed(() =>
+  buildGroups({
+    catalog: availableCatalog.value,
+    proxies: availableProxies.value,
+    featured: featuredPackages.value,
+    themes: availableThemes.value,
+    zh: locale.value === 'zh',
+  }),
 );
 
-const packageCount = computed(() => (pkgIndex.value ? Object.keys(pkgIndex.value).length : 0));
+/** 当前显示的分类；记住的分类在这个机型上没有时用第一个。 */
+const group = computed(() => groups.value.find((item) => item.id === pkgGroup.value) ?? groups.value[0]);
+const searching = computed(() => pkgQuery.value.trim() !== '');
+const visible = computed<PkgEntry[]>(() =>
+  searching.value ? searchEntries(groups.value, pkgQuery.value) : (group.value?.entries ?? []),
+);
+const picked = computed(() => pickedEntries(groups.value, selected.value, themes.value));
 
-function describe(entry: CatalogItem): string {
-  return locale.value === 'zh' ? entry.zh : entry.en;
+function isOn(entry: PkgEntry): boolean {
+  return entry.group === 'themes' ? themes.value.has(entry.name) : selected.value.has(entry.name);
 }
+
+function flip(entry: PkgEntry): void {
+  toggle(entry.group === 'themes' ? form.themes : form.selected, entry.name);
+}
+
+function countIn(entries: PkgEntry[]): number {
+  return entries.filter(isOn).length;
+}
+
+function showGroup(id: PkgGroupId): void {
+  pkgGroup.value = id;
+  pkgQuery.value = '';
+}
+
+function clearPicked(): void {
+  for (const entry of picked.value) flip(entry);
+}
+
+const packageCount = computed(() => (pkgIndex.value ? Object.keys(pkgIndex.value).length : 0));
 
 function restoreDefaults(): void {
   form.removedDefaults = [];
@@ -64,6 +91,102 @@ function restoreDefaults(): void {
 <template>
   <section class="card">
     <h2>{{ t('pkg.section') }}</h2>
+
+    <div class="block">
+      <div class="block-head">
+        <h3>{{ t('pkg.common') }}</h3>
+        <input
+          v-model="pkgQuery"
+          class="pkg-search"
+          type="search"
+          spellcheck="false"
+          autocapitalize="off"
+          autocomplete="off"
+          :placeholder="t('pkg.search')"
+          :aria-label="t('pkg.search')"
+        />
+      </div>
+
+      <div class="pills" role="group" :aria-label="t('pkg.groups')">
+        <button
+          v-for="item in groups"
+          :key="item.id"
+          type="button"
+          class="pill"
+          :class="{ on: !searching && item.id === group?.id }"
+          :aria-pressed="!searching && item.id === group?.id"
+          @click="showGroup(item.id)"
+        >
+          {{ groupLabel(item.id) }}
+          <span v-if="countIn(item.entries)" class="pill-count">{{ countIn(item.entries) }}</span>
+        </button>
+      </div>
+
+      <p v-if="searching" class="hint" role="status">{{ t('pkg.found', { count: visible.length }) }}</p>
+      <p v-else-if="group?.id === 'extra'" class="hint">{{ t('pkg.extraHint') }}</p>
+      <p v-else class="hint">{{ t('pkg.commonHint') }}</p>
+
+      <div v-if="visible.length" class="catalog">
+        <button
+          v-for="entry in visible"
+          :key="entry.name"
+          type="button"
+          class="tile"
+          :class="{ on: isOn(entry) }"
+          :aria-pressed="isOn(entry)"
+          @click="flip(entry)"
+        >
+          <span class="tile-title">{{ entry.title }}</span>
+          <span class="tile-name">{{ entry.name }}</span>
+        </button>
+      </div>
+      <p v-else-if="searching" class="muted">{{ t('pkg.noMatch') }}</p>
+    </div>
+
+    <div v-if="picked.length" class="block">
+      <div class="block-head">
+        <h3>{{ t('pkg.picked') }}</h3>
+        <span class="badge">{{ t('pkg.selectedCount', { count: picked.length }) }}</span>
+        <button type="button" class="link" @click="clearPicked">{{ t('pkg.clear') }}</button>
+      </div>
+      <div class="chips">
+        <button
+          v-for="entry in picked"
+          :key="entry.name"
+          type="button"
+          class="chip picked"
+          :title="entry.name"
+          :aria-label="t('pkg.remove', { name: entry.title })"
+          @click="flip(entry)"
+        >
+          {{ entry.title }}
+          <span aria-hidden="true">×</span>
+        </button>
+      </div>
+      <div v-if="activeThemes.length" class="inline-field">
+        <label for="default-theme">{{ t('pkg.defaultTheme') }}</label>
+        <select id="default-theme" v-model="form.defaultTheme">
+          <option value="">{{ t('pkg.defaultThemeNone') }}</option>
+          <option v-for="name in activeThemes" :key="name" :value="name">{{ themeName(name) }}</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="block">
+      <label class="block-label" for="custom-packages">{{ t('pkg.custom') }}</label>
+      <p class="hint">{{ t('pkg.customHint', { count: packageCount }) }}</p>
+      <PackageInput />
+      <p v-if="parsedCustom.invalid.length" class="field-error" role="alert">
+        {{ t('pkg.invalid', { names: parsedCustom.invalid.join(' ') }) }}
+      </p>
+      <p v-if="unknownCustom.length" class="field-warn">
+        {{ t('pkg.unknown', { names: unknownCustom.join(' ') }) }}
+      </p>
+      <label class="check">
+        <input v-model="form.addZhI18n" type="checkbox" />
+        <span>{{ t('pkg.zhI18n') }}</span>
+      </label>
+    </div>
 
     <!-- Collapsed by default: most people never touch the preinstalled packages. -->
     <details class="block fold">
@@ -94,108 +217,5 @@ function restoreDefaults(): void {
         </button>
       </div>
     </details>
-
-    <div class="block">
-      <div class="block-head">
-        <h3>{{ t('pkg.common') }}</h3>
-        <span v-if="selectedCount" class="badge">{{ t('pkg.selectedCount', { count: selectedCount }) }}</span>
-      </div>
-      <p class="hint">{{ t('pkg.commonHint') }}</p>
-      <div v-for="group in groups" :key="group.category" class="catalog-group">
-        <h4>{{ t(group.label) }}</h4>
-        <div class="catalog">
-          <button
-            v-for="entry in group.items"
-            :key="entry.name"
-            type="button"
-            class="tile"
-            :class="{ on: selected.has(entry.name) }"
-            :aria-pressed="selected.has(entry.name)"
-            @click="toggle(form.selected, entry.name)"
-          >
-            <span class="tile-title">{{ describe(entry) }}</span>
-            <span class="tile-name">{{ entry.name }}</span>
-          </button>
-        </div>
-      </div>
-      <label class="check">
-        <input v-model="form.addZhI18n" type="checkbox" />
-        <span>{{ t('pkg.zhI18n') }}</span>
-      </label>
-    </div>
-
-    <div v-if="availableProxies.length" class="block">
-      <h3>{{ t('pkg.proxy') }}</h3>
-      <div class="chips">
-        <button
-          v-for="entry in availableProxies"
-          :key="entry.name"
-          type="button"
-          class="chip toggle"
-          :class="{ on: selected.has(entry.name) }"
-          :aria-pressed="selected.has(entry.name)"
-          :title="entry.name"
-          @click="toggle(form.selected, entry.name)"
-        >
-          {{ entry.label }}
-        </button>
-      </div>
-    </div>
-
-    <div v-if="featuredPackages.length" class="block">
-      <h3>{{ t('pkg.extra') }}</h3>
-      <p class="hint">{{ t('pkg.extraHint') }}</p>
-      <div class="catalog">
-        <button
-          v-for="entry in featuredPackages"
-          :key="entry.name"
-          type="button"
-          class="tile"
-          :class="{ on: selected.has(entry.name) }"
-          :aria-pressed="selected.has(entry.name)"
-          @click="toggle(form.selected, entry.name)"
-        >
-          <span class="tile-title">{{ locale === 'zh' ? entry.title.zh : entry.title.en }}</span>
-          <span class="tile-name">{{ entry.name }}</span>
-        </button>
-      </div>
-    </div>
-
-    <div v-if="availableThemes.length" class="block">
-      <h3>{{ t('pkg.themes') }}</h3>
-      <div class="chips">
-        <button
-          v-for="name in availableThemes"
-          :key="name"
-          type="button"
-          class="chip toggle"
-          :class="{ on: themes.has(name) }"
-          :aria-pressed="themes.has(name)"
-          :title="name"
-          @click="toggle(form.themes, name)"
-        >
-          {{ themeName(name) }}
-        </button>
-      </div>
-      <div v-if="activeThemes.length" class="inline-field">
-        <label for="default-theme">{{ t('pkg.defaultTheme') }}</label>
-        <select id="default-theme" v-model="form.defaultTheme">
-          <option value="">{{ t('pkg.defaultThemeNone') }}</option>
-          <option v-for="name in activeThemes" :key="name" :value="name">{{ themeName(name) }}</option>
-        </select>
-      </div>
-    </div>
-
-    <div class="block">
-      <label class="block-label" for="custom-packages">{{ t('pkg.custom') }}</label>
-      <p class="hint">{{ t('pkg.customHint', { count: packageCount }) }}</p>
-      <PackageInput />
-      <p v-if="parsedCustom.invalid.length" class="field-error" role="alert">
-        {{ t('pkg.invalid', { names: parsedCustom.invalid.join(' ') }) }}
-      </p>
-      <p v-if="unknownCustom.length" class="field-warn">
-        {{ t('pkg.unknown', { names: unknownCustom.join(' ') }) }}
-      </p>
-    </div>
   </section>
 </template>
