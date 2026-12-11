@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.ts';
 import { HttpError } from '../src/errors.ts';
 import { applyImageOptions, packageError, parseManifest, resolvePackages } from '../src/imagebuild.ts';
+import { writeInside } from '../src/jobs.ts';
 import { BuildQuota, FailureLimiter, clientId } from '../src/ratelimit.ts';
 import { parseBuildRequest, requestHash } from '../src/request.ts';
 import {
@@ -184,6 +185,45 @@ test('clientId groups IPv6 by /64 and unwraps mapped IPv4', () => {
   assert.equal(clientId('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), clientId('2001:0db8:0001:0002::1'));
   assert.notEqual(clientId('2001:db8:1:2::1'), clientId('2001:db8:1:3::1'));
   assert.equal(clientId('::1'), '0:0:0:0::/64');
+  // Where guessing is counted, a whole /48 is one client.
+  assert.equal(clientId('2001:db8:1:2::1', 3), clientId('2001:db8:1:ffff::9', 3));
+  assert.equal(clientId('2001:db8:1:2::1', 3), '2001:db8:1::/48');
+  assert.notEqual(clientId('2001:db8:1:2::1', 3), clientId('2001:db8:2:2::1', 3));
+  assert.equal(clientId('203.0.113.7', 3), '203.0.113.7');
+});
+
+test('writeInside never writes through a link', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'fwgen-inside-'));
+  try {
+    const outside = path.join(dir, 'outside');
+    mkdirSync(outside);
+    writeFileSync(path.join(outside, 'victim'), 'untouched');
+
+    // A plain tree: the directories are made, the file is executable.
+    const plain = path.join(dir, 'plain');
+    await writeInside(plain, ['etc', 'uci-defaults', 'script'], 'one');
+    assert.equal(readFileSync(path.join(plain, 'etc/uci-defaults/script'), 'utf8'), 'one');
+    assert.equal(statSync(path.join(plain, 'etc/uci-defaults/script')).mode & 0o777, 0o755);
+    await writeInside(plain, ['etc', 'uci-defaults', 'script'], 'two');
+    assert.equal(readFileSync(path.join(plain, 'etc/uci-defaults/script'), 'utf8'), 'two');
+
+    // The file itself is a link: the link is replaced, its target is left alone.
+    const fileLink = path.join(dir, 'file-link');
+    mkdirSync(path.join(fileLink, 'etc/uci-defaults'), { recursive: true });
+    symlinkSync(path.join(outside, 'victim'), path.join(fileLink, 'etc/uci-defaults/script'));
+    await writeInside(fileLink, ['etc', 'uci-defaults', 'script'], 'mine');
+    assert.equal(readFileSync(path.join(outside, 'victim'), 'utf8'), 'untouched');
+    assert.equal(readFileSync(path.join(fileLink, 'etc/uci-defaults/script'), 'utf8'), 'mine');
+
+    // A directory on the way is a link: refused.
+    const dirLink = path.join(dir, 'dir-link');
+    mkdirSync(path.join(dirLink, 'etc'), { recursive: true });
+    symlinkSync(outside, path.join(dirLink, 'etc/uci-defaults'));
+    await assert.rejects(writeInside(dirLink, ['etc', 'uci-defaults', 'script'], 'x'), /other than a directory/);
+    assert.deepEqual(readdirSync(outside), ['victim']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('BuildQuota allows a fixed number of builds per sliding hour', () => {
@@ -217,8 +257,8 @@ test('loadConfig validates its input', () => {
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKEN_REQUIRED: 'true' }), /FWGEN_TOKENS is empty/);
   // The administration page: off unless a password is set; with it, tokens can be created later.
   assert.equal(ok.adminDigest, null);
-  const digest = createHash('sha256').update('correct horse battery').digest();
-  assert.deepEqual(loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_ADMIN_PASSWORD: 'correct horse battery' }).adminDigest, digest);
+  const digest = createHash('sha256').update('correct-horse-battery').digest();
+  assert.deepEqual(loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_ADMIN_PASSWORD: 'correct-horse-battery' }).adminDigest, digest);
   assert.deepEqual(loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_ADMIN_PASSWORD: `sha256:${digest.toString('hex')}` }).adminDigest, digest);
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_ADMIN_PASSWORD: 'short' }), /at least 12/);
   assert.throws(
@@ -226,9 +266,13 @@ test('loadConfig validates its input', () => {
     /must not be one of FWGEN_TOKENS/,
   );
   assert.equal(
-    loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKEN_REQUIRED: 'true', FWGEN_ADMIN_PASSWORD: 'correct horse battery' }).tokenRequired,
+    loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKEN_REQUIRED: 'true', FWGEN_ADMIN_PASSWORD: 'correct-horse-battery' }).tokenRequired,
     true,
   );
+  // The password travels in a header: one with a space or a non-ASCII character could never be sent.
+  for (const unusable of ['correct horse battery', '一个很长很长的中文密码一二三']) {
+    assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_ADMIN_PASSWORD: unusable }), /no spaces, no non-ASCII/);
+  }
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_PORT: 'abc' }), /FWGEN_PORT/);
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TRUST_PROXY: '2' }), /FWGEN_TRUST_PROXY/);
   assert.deepEqual(ok.upstreamUrls, ['https://downloads.immortalwrt.org']);
@@ -242,6 +286,13 @@ test('loadConfig validates its input', () => {
     'loopback',
     '172.16.0.0/12',
   ]);
+  // "cloudflare" stands for the ranges Cloudflare's edge connects from.
+  const behindCloudflare = loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TRUST_PROXY: 'loopback,cloudflare' }).trustProxy;
+  assert.equal(behindCloudflare[0], 'loopback');
+  assert.ok(behindCloudflare.includes('173.245.48.0/20') && behindCloudflare.includes('2606:4700::/32'));
+  // The range Cloudflare Workers call from is left out: see CLOUDFLARE_RANGES.
+  assert.ok(!behindCloudflare.includes('2a06:98c0::/29'));
+  assert.ok(!behindCloudflare.includes('cloudflare'));
 });
 
 const USIGN = 'RWSlbxYnTG1Ia0BvB+xd7YdP7QDQACljfpve7sx9KYq94QgIqtlljuME';
@@ -414,7 +465,8 @@ test('parseTokens validates a tokens file', () => {
   });
   assert.equal(tokens[0]?.buildsPerHour, 3);
   assert.equal(tokens[0]?.files, true);
-  assert.equal(tokens[0]?.expires, Date.parse('2030-01-01'));
+  // A bare date means the token works through the end of that day.
+  assert.equal(tokens[0]?.expires, Date.parse('2030-01-02T00:00:00Z'));
   assert.equal(tokens[1]?.files, false);
   assert.equal(tokens[1]?.buildsPerHour, undefined);
   const bad = (entry: object, pattern: RegExp) => assert.throws(() => parseTokens({ tokens: [entry] }), pattern);
@@ -437,7 +489,7 @@ test('parseTokenSpec validates what the administrator asks for', () => {
     name: 'bob',
     buildsPerHour: 5,
     files: true,
-    expires: Date.parse('2027-01-01'),
+    expires: Date.parse('2027-01-02T00:00:00Z'),
   });
   // null means "no limit" and "never", the same as leaving the field out.
   assert.deepEqual(parseTokenSpec({ name: 'c', builds_per_hour: null, expires: null }, now), { name: 'c', files: false });
@@ -451,7 +503,9 @@ test('parseTokenSpec validates what the administrator asks for', () => {
   bad({ name: 'a', builds_per_hour: 1.5 }, /builds_per_hour/);
   bad({ name: 'a', files: 'yes' }, /files/);
   bad({ name: 'a', expires: 'soon' }, /expires/);
-  bad({ name: 'a', expires: '2026-12-10' }, /in the future/);
+  bad({ name: 'a', expires: '2026-12-09' }, /in the future/);
+  // A full timestamp is taken as it is.
+  assert.equal(parseTokenSpec({ name: 'd', expires: '2027-01-01T08:00:00Z' }, now).expires, Date.parse('2027-01-01T08:00:00Z'));
 });
 
 test('ManagedTokens keeps only hashes, and survives a restart', () => {

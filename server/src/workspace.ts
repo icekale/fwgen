@@ -29,11 +29,15 @@ export interface Workspace {
 const BUILD_ENV = { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', TZ: 'UTC' };
 const PROBE_TIMEOUT_MS = 20_000;
 const COPY_TIMEOUT_MS = 10 * 60_000;
-/** Package cache entries are plain files with unremarkable names. */
-const CACHE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+~-]*$/;
+/**
+ * Package cache entries are plain package files with unremarkable names. Package
+ * indexes stay out of the shared cache: every build fetches its own, so one build
+ * cannot hand a stale index to the next.
+ */
+const CACHE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+~-]*\.(apk|ipk)$/;
 
 /** Deletes a tree even if a build left directories it cannot enter. */
-async function removeTree(dir: string): Promise<void> {
+export async function removeTree(dir: string): Promise<void> {
   try {
     await rm(dir, { recursive: true, force: true });
   } catch {
@@ -244,7 +248,9 @@ export class Workspaces {
     let added = 0;
     let names: string[] = [];
     try {
-      names = await readdir(dl);
+      // The build owns this directory and may have swapped it for a link to somewhere
+      // else on the server; only a real directory is read.
+      if ((await lstat(dl)).isDirectory()) names = await readdir(dl);
     } catch {
       // the build never got as far as downloading
     }

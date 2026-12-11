@@ -13,6 +13,12 @@ const timer = setInterval(() => {
   app.housekeeping().catch((err) => app.server.log.error({ err }, 'housekeeping failed'));
 }, HOUSEKEEPING_INTERVAL_MS);
 
+// A rejection nobody handled is a bug, but not a reason to drop every build in progress:
+// report it and keep serving.
+process.on('unhandledRejection', (err) => {
+  app.server.log.error({ err }, 'unhandled rejection');
+});
+
 let stopping = false;
 const shutdown = (signal: string) => {
   if (stopping) return;

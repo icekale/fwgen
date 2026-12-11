@@ -260,7 +260,7 @@
   `tokens` 是在管理页面上创建的；`configured` 是写在配置里的（`source` 为 `env` 或 `file`），只读。
   令牌本身和它的哈希都不会返回。
 - `POST /api/v1/admin/tokens`：创建。请求体 `{ "name", "builds_per_hour"?, "expires"?, "files"? }`；
-  `builds_per_hour` 省略表示不限，`expires` 是日期或完整时间，省略表示不过期。
+  `builds_per_hour` 省略表示不限，`expires` 是日期或完整时间，省略表示不过期；只写日期时，那一天（UTC）结束前仍然有效。
   成功返回 201 `{ "status": 201, "token": "<48 位十六进制>", "entry": { … } }`，`token` 只在这里出现一次。
   名称已被占用返回 409。
 - `PATCH /api/v1/admin/tokens/{id}`：请求体 `{ "disabled": true | false }`，停用或启用。

@@ -26,14 +26,70 @@ fw.example.com {
 }
 ```
 
+用 Nginx 时，`location` 里**必须**有下面这一行。没有它，访客自己发来的 `X-Forwarded-For` 会原样传给服务，
+每个人都能随便自称是谁，限流就形同虚设：
+
+```
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
 8787 已被别的服务占用时，在 `.env` 里改 `FWGEN_HOST_PORT`。机器比较小、还跑着别的服务时，用 `FWGEN_MEM_LIMIT`
 限制容器的内存，并把 `FWGEN_CONCURRENCY` 设为 1。实测在 2 核、2 GB 内存的机器上可以这样运行：
-第一次构建 x86/64 用了 5 分半钟（含下载 ImageBuilder），数据目录占用约 300 MB，镜像本身约 1 GB。
+某个平台的第一次构建要 5 分钟左右（含下载 ImageBuilder 和软件包），之后同一平台的构建约 2 分钟，容器内存最高用到约 300 MB。
+
+磁盘主要花在缓存的 ImageBuilder 上，各平台差别很大：x86/64 解压后约 230 MB，mediatek/filogic 约 2.4 GB。
+磁盘不宽裕时把 `FWGEN_MAX_IMAGEBUILDERS` 调小（最少 1），代价是换平台时要重新下载。镜像本身约 1 GB。
+
+### 反向代理也在 Docker 里
+
+反向代理是另一个容器（Caddy、Nginx Proxy Manager、Traefik 等）时，它访问不到宿主机的 `127.0.0.1:8787`。
+让本服务加入代理所在的 Docker 网络即可。在 `docker-compose.yml` 旁边新建 `docker-compose.override.yml`：
+
+```yaml
+services:
+  fwgen:
+    networks: [default, proxy]
+networks:
+  proxy:
+    external: true
+    name: 代理所在的网络名   # docker network ls 里能看到
+```
+
+`docker compose up -d` 之后，代理里把上游写成 `fwgen:8787`（Caddy 是 `reverse_proxy fwgen:8787`）。
+`.env.example` 里的 `FWGEN_TRUST_PROXY` 对这种方式同样适用。
+
+### 前面还有 Cloudflare
+
+域名开了 Cloudflare 代理（橙色云朵）时，到达反向代理的连接来自 Cloudflare 的节点，访客的地址在
+`X-Forwarded-For` 里再往前一位。要让服务认出真正的访客，两处都要信任 Cloudflare：
+
+1. **本服务**：`FWGEN_TRUST_PROXY=loopback,uniquelocal,cloudflare`。`cloudflare` 代表 Cloudflare 公布的节点地址段
+   （内置的是 2026 年 12 月的列表）。
+2. **反向代理**：要把 Cloudflare 传来的 `X-Forwarded-For` 接着往后传，并在末尾加上连接它的那个地址。Nginx 的
+   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` 就是这样。Caddy 默认会丢掉不信任的来源传来的
+   这个头，需要在 Caddyfile 开头的全局选项里列出 Cloudflare 的地址段（<https://www.cloudflare.com/ips/>）：
+
+   ```
+   {
+       servers {
+           trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+       }
+   }
+   ```
+
+`cloudflare` 里特意不含 `2a06:98c0::/29`：Cloudflare Workers 发出的请求以这一段里的地址作为访客地址，
+信任它的话，任何人都能借一个 Worker 冒充别的地址。
+
+不这样配的后果：所有访客被算成少数几个 Cloudflare 节点，共用限流额度，一个人用完大家都得等。
+配完后可以在服务日志里核对：`docker compose logs fwgen | grep remoteAddress` 里应当是访客自己的地址。
+
+用 Cloudflare Tunnel（cloudflared 直接连到 `127.0.0.1:8787`）时不需要这些，`.env.example` 里的默认值就对。
 
 上线前要确认的几项：
 
 - **`FWGEN_TRUST_PROXY`**。限流按访客 IP 计算，服务要靠它知道该相信谁传来的 `X-Forwarded-For`。
-  没设对的话，所有访客会被当成同一个人，共用一份额度。`.env.example` 里的值适用于上面这种部署方式。
+  没设对的话，所有访客会被当成同一个人，共用一份额度。`.env.example` 里的值适用于上面这种部署方式；
+  前面还有 Cloudflare 时要加上 `cloudflare`，见下面的「前面还有 Cloudflare」。
 - **`FWGEN_UPSTREAM_URL`**。可以填多个下载服务器让服务自己选，见「上游下载服务器」。
 - **`FWGEN_PREWARM`**。某个平台第一次构建要先下载 ImageBuilder 和两百多个软件包，需要两到五分钟。
   把常用平台写在这里（如 `x86/64`），服务启动后会先自己构建一次，访客就不用等这一趟。
@@ -56,7 +112,8 @@ fw.example.com {
 - 看不到服务的文件、令牌和进程，也看不到别的构建。
 - 用的是 ImageBuilder 的一份私有副本，构建结束就丢弃。缓存的 ImageBuilder 始终保持上游发布时的原样，
   一次构建留不下任何东西给下一次。
-- 已下载的软件包缓存对构建是只读的。包管理器安装前会按签名过的索引校验每个包；发现坏包时服务会清空缓存。
+- 已下载的软件包缓存对构建是只读的，里面只有软件包文件；软件包索引每次构建都重新取，不经过缓存。
+  包管理器安装前会按签名过的索引校验每个包；发现坏包时服务会清空缓存。
 - 构建输出目录里只保留普通文件，链接之类的一律丢弃后才对外提供下载。
 
 沙箱不隔离网络：构建要下载软件包，所以也能访问服务器能访问的内网地址。部署在云上时，
@@ -82,7 +139,8 @@ sudo sysctl --system
 
 沙箱起不来时服务会拒绝启动，并在日志里说明原因。
 
-这套配置实际验证过的环境：Debian 13（内核 6.12，AppArmor 开启）上的 Docker 29，沙箱开启，完整构建了一个 x86/64 固件。
+这套配置实际验证过的环境：Debian 13（内核 6.12，AppArmor 开启）上的 Docker 29，沙箱开启，完整构建了 x86/64 和
+mediatek/filogic（GL-MT6000）的固件，后者还装了示例里的第三方软件源（iStore、Nikki）。
 Ubuntu 24.04 上每次 CI 都会按本文的方式（docker compose、放开上面那条 sysctl、沙箱开启）启动一次服务并确认沙箱可用，
 但没有在那里做过完整构建。
 
@@ -195,18 +253,19 @@ FWGEN_UPSTREAM_URL=https://downloads.immortalwrt.org,https://mirror.nju.edu.cn/i
 - **管理页面**：设了 `FWGEN_ADMIN_PASSWORD` 之后，在页面上创建、停用和删除令牌，立即生效，见下面的「管理页面」。
 - **`FWGEN_TOKENS`**：写在环境变量里，逗号分隔，没有额度限制，可以用文件包。改动要重启。
 - **`FWGEN_TOKENS_FILE`**：一个 JSON 文件，格式见 `config/tokens.example.json`。每个令牌有名字，可以单独设
-  每小时构建次数（`builds_per_hour`）、到期日（`expires`）、是否允许文件包（`files`）。
-  文件改动后几秒内生效，增删令牌不用重启；改坏了会保留上一次的内容并在日志里报错。
+  每小时构建次数（`builds_per_hour`）、到期日（`expires`，只写日期时那一天结束前仍然有效，按 UTC 算）、是否允许文件包（`files`）。
+  文件改动后几秒内生效，增删令牌不用重启；改坏了会保留上一次的内容并在日志里报错；把文件删掉，里面的令牌随即失效。
   `token` 可以换成 `sha256`，这样文件里不出现令牌本身。
 
 后两种给法要自己生成令牌：`openssl rand -hex 24`。`FWGEN_TOKEN_REQUIRED=true` 时没有令牌不能构建，站点变成私有。
 
 ### 管理页面
 
-在 `.env` 里设置管理员密码（至少 12 个字符）并重启，页面底部会出现「管理」链接，地址是 `/#/admin`：
+在 `.env` 里设置管理员密码并重启，页面底部会出现「管理」链接，地址是 `/#/admin`。
+密码至少 12 个字符，只能用英文字母、数字和标点（不能有空格和中文），建议直接生成一个随机的：
 
 ```sh
-FWGEN_ADMIN_PASSWORD=换成你自己的一长串密码
+openssl rand -hex 16        # 把输出填到 FWGEN_ADMIN_PASSWORD=
 ```
 
 用这个密码登录后可以：
@@ -221,7 +280,9 @@ FWGEN_ADMIN_PASSWORD=换成你自己的一长串密码
 
 - 不设 `FWGEN_ADMIN_PASSWORD` 就没有管理页面，相关接口一律返回 404。
 - 服务器只保存每个令牌的 SHA-256（在数据目录的 `tokens.json` 里，仅服务自己可读），拿到这个文件也登录不了。
-- 同一个访客连续输错 5 次密码后，要等 15 分钟才能再试。这依赖 `FWGEN_TRUST_PROXY` 设对，否则所有人会被算成同一个访客。
+- 同一个访客连续输错 5 次密码后，要等 15 分钟才能再试（IPv6 按 /48 算一个访客）。这依赖 `FWGEN_TRUST_PROXY` 设对，
+  否则所有人会被算成同一个访客。这只能拖慢猜密码，挡不住手里有大量地址的人，所以密码要用随机生成的；
+  也可以在反向代理上只允许自己的地址访问 `/api/v1/admin/`。
 - 密码只保存在浏览器当前标签页里，关掉标签页就要重新输入；它只发给本站的管理接口。
 - 不想把密码明文写进 `.env` 时，可以写它的哈希：`FWGEN_ADMIN_PASSWORD=sha256:<64 位十六进制>`
   （`printf %s '你的密码' | sha256sum`）。
@@ -239,6 +300,9 @@ FWGEN_ADMIN_PASSWORD=换成你自己的一长串密码
 - 生成的固件保留 24 小时，总量超过 20 GB 时先删最旧的。
 
 IPv6 访客按 /64 归并。
+
+这些限制都是按地址算的，挡得住普通的滥用，挡不住手里有很多地址的人：他们可以一直占着构建队列。
+遇到这种情况，开人机验证，或者用 `FWGEN_TOKEN_REQUIRED=true` 改成只有持令牌的人能构建。
 
 **人机验证**：填上 `FWGEN_TURNSTILE_SITE_KEY` 和 `FWGEN_TURNSTILE_SECRET`（在 Cloudflare 后台免费申请 Turnstile）后，
 没有令牌的访客每次发起新构建前要通过一次验证；取已有结果不需要。验证服务连不上时不放行。
@@ -259,6 +323,9 @@ curl -H "Authorization: Bearer <令牌>" https://fw.example.com/api/v1/stats
 - 软件包只能来自上游软件源和站点自己配置的第三方软件源，访客不能指定软件源。包名、机型、版本在进入构建命令前
   都按白名单校验，构建命令不经过 shell。
 - 构建在沙箱里进行，拿不到服务的环境变量和文件，见「构建隔离」。
+- 沙箱不隔离网络，所以一次构建里运行的代码（文件包里的脚本、第三方软件包的安装脚本）可以像本机的反向代理一样
+  访问服务自己的端口，并自称任何访客地址：按地址计算的限制，包括管理页面的输错次数限制，对它不起作用。
+  这是文件包只该开放给信得过的人、第三方软件源只该加信得过的来源、管理员密码要用随机生成的另一个原因。
 - 上游的校验和清单要通过签名校验才被采信，见「上游下载服务器」。
 - 首次启动脚本只在刷入固件的设备上执行，不在服务器上执行。
 - 自定义文件包里的启动脚本会在组装固件时执行（在沙箱里）。这个功能默认关闭，开启后也只对允许的令牌开放。

@@ -5,17 +5,18 @@ const HOUR_MS = 3_600_000;
 
 /**
  * Reduces an address to the identity limits are applied to. IPv6 clients are
- * grouped by /64, since a single subscriber controls a whole /64.
+ * grouped by /64, since a single subscriber controls a whole /64; `groups` = 3
+ * groups them by /48 instead, the largest block usually handed to one customer.
  */
-export function clientId(ip: string): string {
+export function clientId(ip: string, groups: 3 | 4 = 4): string {
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
   if (mapped) return mapped[1]!;
   if (!ip.includes(':')) return ip;
   const [head = '', tail] = ip.split('::') as [string, string | undefined];
   const left = head === '' ? [] : head.split(':');
   const right = tail === undefined || tail === '' ? [] : tail.split(':');
-  const groups = tail === undefined ? left : [...left, ...new Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
-  return `${groups.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`;
+  const all = tail === undefined ? left : [...left, ...new Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
+  return `${all.slice(0, groups).map((g) => g.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/${groups * 16}`;
 }
 
 /**
@@ -94,6 +95,7 @@ export class FailureLimiter {
   private max: number;
   private windowMs: number;
   private failures = new Map<string, number[]>();
+  private sweptAt = 0;
 
   constructor(max: number, windowMs: number) {
     this.max = max;
@@ -113,8 +115,10 @@ export class FailureLimiter {
     const recent = this.failures.get(client) ?? [];
     recent.push(now);
     this.failures.set(client, recent);
-    // Bounded: a flood of addresses must not grow the table forever.
-    if (this.failures.size > 10_000) {
+    // A flood of addresses must not grow the table forever, nor make every failure
+    // walk all of it: expired entries are dropped at most once a minute.
+    if (now - this.sweptAt >= 60_000) {
+      this.sweptAt = now;
       for (const [key, times] of this.failures) {
         if (times.every((t) => now - t >= this.windowMs)) this.failures.delete(key);
       }

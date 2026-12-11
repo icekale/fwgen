@@ -31,6 +31,12 @@ services:
       - systempaths=unconfined
     cap_drop:
       - ALL
+    # The server logs every request; without a limit Docker keeps all of it forever.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     # A build must not be able to take the whole machine down.
     pids_limit: 4096
     mem_limit: ${FWGEN_MEM_LIMIT:-6g}

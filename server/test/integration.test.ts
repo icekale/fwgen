@@ -4,7 +4,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -31,6 +42,8 @@ image:
 	@case " $(PACKAGES) " in *" slowpkg "*) sleep 3;; esac
 	@case " $(PACKAGES) " in *" bigpkg "*) echo "image is too big" >&2; exit 1;; esac
 	@mkdir -p $(BIN_DIR)
+	@case " $(PACKAGES) " in *" lockdir "*) mkdir -p $(BIN_DIR)/locked/inner; chmod 000 $(BIN_DIR)/locked; echo "gave up" >&2; exit 1;; esac
+	@case " $(PACKAGES) " in *" linkdl "*) rm -rf dl; ln -s /tmp/fwgen-linkdl-victim dl;; esac
 	@echo "Building images for $(PROFILE)"
 	@printf 'firmware %s rootfs=%s' "$(PROFILE)" "$(ROOTFS_PARTSIZE)" > $(BIN_DIR)/fake-$(PROFILE)-squashfs-sysupgrade.bin
 	@echo "$(PACKAGES)" > $(BIN_DIR)/packages.txt
@@ -323,6 +336,10 @@ describe('fwgen API', { skip }, () => {
     const post = (body: object) => call(app, 'POST', '/api/v1/build', body);
     assert.equal((await post({ ...REQUEST, packages: ['a;b'] })).status, 400);
     assert.equal((await post({ ...REQUEST, profile: 'nope' })).body.detail, 'Unsupported profile: nope');
+    // Names every object has are not profiles.
+    for (const inherited of ['constructor', 'toString', '__proto__']) {
+      assert.equal((await post({ ...REQUEST, profile: inherited })).status, 400, inherited);
+    }
     assert.equal((await post({ ...REQUEST, version: '23.05.4' })).body.detail, 'Unsupported version: 23.05.4');
     assert.equal((await post({ ...REQUEST, target: 'nope/generic' })).status, 400);
     assert.equal((await post({ ...REQUEST, repositories: { x: 'https://example.org' } })).status, 400);
@@ -354,6 +371,8 @@ describe('fwgen API', { skip }, () => {
     assert.equal(ok.statusCode, 200);
     assert.equal(ok.headers['content-disposition'], 'attachment');
     assert.equal(ok.headers['x-content-type-options'], 'nosniff');
+    // Whatever the file is called, it is not given a type a browser would act on.
+    assert.equal(ok.headers['content-type'], 'application/octet-stream');
     for (const url of [
       `/store/${hash}/`,
       `/store/${hash}/../../builds/${hash}/job.json`,
@@ -376,14 +395,14 @@ describe('fwgen API', { skip }, () => {
     const tarball = path.join(fx.dataDir, 'files.tar.gz');
     execFileSync('tar', ['-czf', tarball, '-C', pkg, 'files']);
 
-    const upload = (token?: string, name = 'files.tar.gz') => {
+    const upload = (token?: string, name = 'files.tar.gz', archive = tarball) => {
       const boundary = 'fwgenboundary';
       const payload = Buffer.concat([
         Buffer.from(
           `--${boundary}\r\ncontent-disposition: form-data; name="file"; filename="${name}"\r\n` +
             'content-type: application/octet-stream\r\n\r\n',
         ),
-        readFileSync(tarball),
+        readFileSync(archive),
         Buffer.from(`\r\n--${boundary}--\r\n`),
       ]);
       return app.server.inject({
@@ -422,6 +441,37 @@ describe('fwgen API', { skip }, () => {
       '755 ./etc/init.d/hello',
       '755 ./etc/uci-defaults/99-fwgen-defaults',
     ]);
+
+    // A file package may contain links. Where the server writes the first-boot script, a
+    // link must not send the write somewhere else on the server.
+    const victim = path.join(fx.dataDir, 'victim.txt');
+    writeFileSync(victim, 'untouched');
+    const pack = (name: string, make: (dir: string) => void): string => {
+      const dir = path.join(fx.dataDir, name);
+      mkdirSync(path.join(dir, 'files'), { recursive: true });
+      make(path.join(dir, 'files'));
+      const file = path.join(fx.dataDir, `${name}.tar.gz`);
+      execFileSync('tar', ['-czf', file, '-C', dir, 'files']);
+      return file;
+    };
+    const linkedFile = pack('linked-file', (dir) => {
+      mkdirSync(path.join(dir, 'etc/uci-defaults'), { recursive: true });
+      symlinkSync(victim, path.join(dir, 'etc/uci-defaults/99-fwgen-defaults'));
+    });
+    const first = (await upload(TOKEN, 'files.tar.gz', linkedFile)).json();
+    const replaced = await build(app, { files_id: first.files_id, defaults: 'echo replaced\n' }, TOKEN);
+    assert.equal(replaced.status, 200, JSON.stringify(replaced.body));
+    assert.equal(readFileSync(victim, 'utf8'), 'untouched');
+    assert.equal(await artifact(app, replaced.body.bin_dir, 'defaults.txt'), 'echo replaced\n');
+
+    const elsewhere = path.join(fx.dataDir, 'elsewhere');
+    mkdirSync(elsewhere);
+    const linkedDir = pack('linked-dir', (dir) => symlinkSync(elsewhere, path.join(dir, 'etc')));
+    const second = (await upload(TOKEN, 'files.tar.gz', linkedDir)).json();
+    const refused = await build(app, { files_id: second.files_id, defaults: 'echo refused\n' }, TOKEN);
+    assert.equal(refused.status, 500);
+    assert.match(refused.body.detail, /other than a directory at etc/);
+    assert.deepEqual(readdirSync(elsewhere), []);
   });
 });
 
@@ -505,6 +555,22 @@ describe('fwgen limits', { skip }, () => {
       rmSync(fx.dataDir, { recursive: true, force: true });
     }
 
+    // Cloudflare in front of the proxy: the header reads "visitor, Cloudflare's edge".
+    const fx3 = makeFixture();
+    const behindCloudflare = makeApp(fx3, { FWGEN_BUILDS_PER_HOUR: '1', FWGEN_TRUST_PROXY: 'loopback,cloudflare' });
+    await behindCloudflare.init();
+    try {
+      assert.equal((await post(behindCloudflare, 'a', '198.51.100.1, 173.245.48.5', '127.0.0.1')).statusCode, 202);
+      assert.equal((await post(behindCloudflare, 'b', '198.51.100.2, 2606:4700::1', '127.0.0.1')).statusCode, 202);
+      assert.equal((await post(behindCloudflare, 'c', '198.51.100.1, 162.158.1.1', '127.0.0.1')).statusCode, 429);
+      // An address in front of one that is not Cloudflare's is the visitor's own claim: not believed.
+      assert.equal((await post(behindCloudflare, 'd', '198.51.100.3, 203.0.113.8', '127.0.0.1')).statusCode, 202);
+      assert.equal((await post(behindCloudflare, 'e', '198.51.100.4, 203.0.113.8', '127.0.0.1')).statusCode, 429);
+    } finally {
+      await behindCloudflare.shutdown();
+      rmSync(fx3.dataDir, { recursive: true, force: true });
+    }
+
     const fx2 = makeFixture();
     const direct = makeApp(fx2, { FWGEN_BUILDS_PER_HOUR: '1' });
     await direct.init();
@@ -514,6 +580,20 @@ describe('fwgen limits', { skip }, () => {
     } finally {
       await direct.shutdown();
       rmSync(fx2.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('requests for addresses that do not exist count against the request limit', async () => {
+    const fx = makeFixture();
+    const app = makeApp(fx, { FWGEN_REQUESTS_PER_MINUTE: '10' });
+    await app.init();
+    try {
+      const statuses: number[] = [];
+      for (let i = 0; i < 12; i++) statuses.push((await call(app, 'POST', `/no-such-thing-${i}`)).status);
+      assert.deepEqual(statuses, [...new Array(10).fill(404), 429, 429]);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
     }
   });
 
@@ -815,6 +895,40 @@ describe('fwgen build isolation', { skip }, () => {
     } finally {
       await app.shutdown();
       rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('what a build leaves behind neither reaches outside it nor stops the server', async () => {
+    const fx = makeFixture();
+    const outside = '/tmp/fwgen-linkdl-victim';
+    rmSync(outside, { recursive: true, force: true });
+    mkdirSync(outside);
+    writeFileSync(path.join(outside, 'secret-1.0.apk'), 'not a package', { mode: 0o600 });
+    let app = makeApp(fx);
+    await app.init();
+    try {
+      // The build swaps its download directory for a link to a directory of the server's.
+      const linked = await build(app, { packages: ['linkdl'] });
+      assert.equal(linked.status, 200, JSON.stringify(linked.body));
+      const cached = execFileSync('find', [path.join(fx.dataDir, 'data'), '-name', 'secret-1.0.apk']).toString();
+      assert.equal(cached, '', 'nothing from outside the build is taken into the shared package cache');
+      assert.equal(statSync(path.join(outside, 'secret-1.0.apk')).mode & 0o777, 0o600);
+
+      // The build fails and leaves a directory nobody can enter in its output.
+      const locked = await build(app, { packages: ['lockdir'] });
+      assert.equal(locked.status, 500, JSON.stringify(locked.body));
+      assert.equal((await call(app, 'GET', '/healthz')).status, 200);
+      assert.deepEqual(readdirSync(path.join(fx.dataDir, 'data', 'store')).filter((name) => name.startsWith('.tmp-')), []);
+      // The server still builds, and still starts.
+      assert.equal((await build(app, { packages: ['afterwards'] })).status, 200);
+      await app.shutdown();
+      app = makeApp(fx);
+      await app.init();
+      assert.equal((await call(app, 'GET', '/healthz')).status, 200);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 
@@ -1150,6 +1264,50 @@ describe('fwgen operations', { skip }, () => {
       // ...and to reach GitHub's API, for builds on the visitor's own Actions.
       assert.match(csp, /connect-src 'self'[^;]* https:\/\/api\.github\.com/);
       assert.deepEqual((await app.server.inject({ method: 'GET', url: '/api/v1/overview' })).json().github, { enabled: true });
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('requests sent together cannot get past the limits while their verification is checked', async () => {
+    const fx = makeFixture();
+    const slowCaptcha = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) !== 'https://challenges.cloudflare.com/turnstile/v0/siteverify') return fx.fetch(input, init);
+      await new Promise((r) => setTimeout(r, 100));
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }) as typeof fetch;
+    const app = createApp(
+      loadConfig({
+        FWGEN_DATA_DIR: path.join(fx.dataDir, 'data'),
+        FWGEN_UPSTREAM_URL: UPSTREAM,
+        FWGEN_VERIFY_SIGNATURES: 'false',
+        FWGEN_SANDBOX: SANDBOX,
+        FWGEN_REQUESTS_PER_MINUTE: '1000000',
+        FWGEN_BUILDS_PER_HOUR: '2',
+        FWGEN_MAX_PENDING_PER_CLIENT: '1000',
+        FWGEN_TURNSTILE_SITE_KEY: 'site-key',
+        FWGEN_TURNSTILE_SECRET: 'the-secret',
+      }),
+      slowCaptcha,
+      false,
+    );
+    await app.init();
+    try {
+      // Warm the metadata so that every request reaches the verification at the same moment.
+      await call(app, 'POST', '/api/v1/build', { ...REQUEST, profile: 'nope' });
+      const replies = await Promise.all(
+        ['a', 'b', 'c', 'd', 'e', 'f'].map((pkg) =>
+          app.server.inject({
+            method: 'POST',
+            url: '/api/v1/build',
+            payload: { ...REQUEST, packages: [`burst-${pkg}`] },
+            headers: { 'x-captcha-token': `good-${pkg}` },
+          }),
+        ),
+      );
+      const statuses = replies.map((r) => r.statusCode).sort();
+      assert.deepEqual(statuses, [202, 202, 429, 429, 429, 429]);
     } finally {
       await app.shutdown();
       rmSync(fx.dataDir, { recursive: true, force: true });

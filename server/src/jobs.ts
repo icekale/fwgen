@@ -2,7 +2,7 @@ import { createWriteStream, type WriteStream } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Config } from './config.ts';
-import { errorMessage } from './errors.ts';
+import { HttpError, errorMessage } from './errors.ts';
 import { packageError, parseManifest, resolvePackages } from './imagebuild.ts';
 import type { ImagebuilderCache, ImagebuilderLease } from './imagebuilder.ts';
 import { type BuildRequest, HASH_RE } from './request.ts';
@@ -10,7 +10,7 @@ import { CLEAN_PATH, run } from './run.ts';
 import { type Sources, formatFor } from './sources.ts';
 import type { ProfileImage, ProfileInfo, ProfilesJson, Upstream } from './upstream.ts';
 import type { Uploads } from './uploads.ts';
-import type { Workspace, Workspaces } from './workspace.ts';
+import { type Workspace, type Workspaces, removeTree } from './workspace.ts';
 
 export type JobState = 'queued' | 'running' | 'done' | 'failed';
 export type Stage =
@@ -55,6 +55,28 @@ export interface Logger {
   error(obj: unknown, msg?: string): void;
 }
 
+/**
+ * Writes an executable file below `root` without following links. The directory
+ * comes from an uploaded file package, which may contain links, and a link in the
+ * way would make the server write wherever it points, outside the build.
+ */
+export async function writeInside(root: string, parts: string[], content: string): Promise<void> {
+  let dir = root;
+  await mkdir(dir, { recursive: true });
+  for (const name of parts.slice(0, -1)) {
+    dir = path.join(dir, name);
+    const info = await lstat(dir).catch(() => undefined);
+    if (info === undefined) await mkdir(dir);
+    else if (!info.isDirectory()) {
+      throw new BuildError(`The file package has something other than a directory at ${parts.slice(0, -1).join('/')}`);
+    }
+  }
+  const file = path.join(dir, parts[parts.length - 1]!);
+  await removeTree(file);
+  // "wx" refuses to write through anything that appeared in the meantime.
+  await writeFile(file, content, { flag: 'wx', mode: 0o755 });
+}
+
 /** A build failure whose message is safe and useful to show to the requester. */
 class BuildError extends Error {}
 
@@ -71,15 +93,23 @@ class JobLog {
   private err: WriteStream;
   private written = 0;
   private truncated = false;
+  /** Set when the log could not be written (a full disk, say); the build then fails. */
+  failed: Error | undefined;
 
   constructor(dir: string) {
     this.combined = createWriteStream(path.join(dir, 'build.log'), { flags: 'a' });
     this.out = createWriteStream(path.join(dir, 'stdout.log'), { flags: 'a' });
     this.err = createWriteStream(path.join(dir, 'stderr.log'), { flags: 'a' });
+    // Without a listener, a failed write would take the whole server down.
+    for (const stream of [this.combined, this.out, this.err]) {
+      stream.on('error', (err) => {
+        this.failed ??= err;
+      });
+    }
   }
 
   write(kind: 'stdout' | 'stderr', chunk: Buffer | string): void {
-    if (this.truncated) return;
+    if (this.truncated || this.failed) return;
     const data = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     this.written += data.length;
     if (this.written > MAX_LOG_BYTES) {
@@ -94,7 +124,13 @@ class JobLog {
   async close(): Promise<void> {
     await Promise.all(
       [this.combined, this.out, this.err].map(
-        (s) => new Promise<void>((resolve) => s.end(() => resolve())),
+        (s) =>
+          new Promise<void>((resolve) => {
+            // A stream that failed never calls back from end().
+            if (s.destroyed) return resolve();
+            s.once('error', () => resolve());
+            s.end(() => resolve());
+          }),
       ),
     );
   }
@@ -218,14 +254,14 @@ export class BuildQueue {
         // unreadable record
       }
       if (!job || job.hash !== name) {
-        await rm(dir, { recursive: true, force: true });
+        await removeTree(dir).catch(() => {});
         continue;
       }
       if (job.state === 'done') {
         try {
           await stat(path.join(this.storeDir, name));
         } catch {
-          await rm(dir, { recursive: true, force: true });
+          await removeTree(dir).catch(() => {});
           continue;
         }
       }
@@ -239,7 +275,7 @@ export class BuildQueue {
         job.stage = 'queued';
         job.detail = 'queued';
         delete job.started_at;
-        await rm(path.join(this.jobDir(job.hash), 'files'), { recursive: true, force: true });
+        await removeTree(path.join(this.jobDir(job.hash), 'files')).catch(() => {});
         this.pending.push(job.hash);
       }
       this.jobs.set(job.hash, job);
@@ -248,7 +284,10 @@ export class BuildQueue {
     // Artifacts without a finished job belong to builds that never completed.
     for (const name of await readdir(this.storeDir)) {
       if (this.jobs.get(name)?.state !== 'done') {
-        await rm(path.join(this.storeDir, name), { recursive: true, force: true });
+        // Never fatal: what a broken build left behind must not keep the server from starting.
+        await removeTree(path.join(this.storeDir, name)).catch((err) =>
+          this.log.error({ err, name }, 'could not remove leftover build output'),
+        );
       }
     }
     this.pump();
@@ -306,7 +345,7 @@ export class BuildQueue {
   private async resetJobDir(job: Job): Promise<void> {
     const dir = this.jobDir(job.hash);
     try {
-      await rm(dir, { recursive: true, force: true });
+      await removeTree(dir);
       await mkdir(dir, { recursive: true });
       await this.persist(job);
     } catch (err) {
@@ -339,10 +378,23 @@ export class BuildQueue {
       const [hash] = this.pending.splice(index, 1) as [string];
       const job = this.jobs.get(hash)!;
       this.running.add(hash);
-      void this.execute(job).finally(() => {
-        this.running.delete(hash);
-        this.pump();
-      });
+      void this.execute(job)
+        .catch((err) => {
+          // execute() deals with a failed build itself; this is the server failing to
+          // record one. The job must still end, or it would hold its slot forever.
+          this.log.error({ err, hash }, 'build could not be completed');
+          if (job.state === 'running' && !this.stopped) {
+            job.state = 'failed';
+            job.stage = 'failed';
+            job.detail = 'The build server hit an internal error';
+            job.finished_at = new Date().toISOString();
+            delete job.request.defaults;
+          }
+        })
+        .finally(() => {
+          this.running.delete(hash);
+          this.pump();
+        });
     }
   }
 
@@ -357,22 +409,30 @@ export class BuildQueue {
 
   private async execute(job: Job): Promise<void> {
     const dir = this.jobDir(job.hash);
-    await mkdir(dir, { recursive: true });
     job.state = 'running';
     job.stage = 'init';
     job.detail = 'started';
     job.started_at = new Date().toISOString();
+    await mkdir(dir, { recursive: true });
     const log = new JobLog(dir);
     let failure: unknown;
     try {
       await this.persist(job);
       job.result = await this.build(job, log);
+      if (log.failed) throw log.failed;
     } catch (err) {
       failure = err ?? new Error('unknown failure');
     }
 
-    await rm(path.join(dir, 'files'), { recursive: true, force: true });
-    await rm(path.join(this.storeDir, `.tmp-${job.hash}`), { recursive: true, force: true });
+    // A build can leave directories behind that the server cannot enter; they must not stop the cleanup.
+    for (const leftover of [path.join(dir, 'files'), path.join(this.storeDir, `.tmp-${job.hash}`)]) {
+      await removeTree(leftover).catch((err) => this.log.error({ err, leftover }, 'could not remove build leftovers'));
+    }
+    if (failure !== undefined && job.result !== undefined) {
+      // The build itself worked but its log could not be kept: there is no result to serve.
+      delete job.result;
+      await removeTree(path.join(this.storeDir, job.hash)).catch(() => {});
+    }
 
     if (failure !== undefined && this.stopped) {
       // The server is shutting down and killed the build. The record on disk
@@ -461,12 +521,16 @@ export class BuildQueue {
         void this.setStage(job, 'download_imagebuilder');
       });
     } catch (err) {
-      throw new BuildError(errorMessage(err));
+      if (err instanceof HttpError) throw new BuildError(err.message);
+      // The reason is worth telling the requester (a download that failed, a checksum that
+      // does not match), but not where things are kept on this server.
+      this.log.error({ err, hash }, 'could not prepare the ImageBuilder');
+      throw new BuildError(errorMessage(err).replaceAll(this.cfg.dataDir, '(data)'));
     }
 
     let ws: Workspace | undefined;
     try {
-      const profile = profiles.profiles[request.profile];
+      const profile = Object.hasOwn(profiles.profiles, request.profile) ? profiles.profiles[request.profile] : undefined;
       if (!profile) throw new BuildError(`Unsupported profile: ${request.profile}`);
       ws = await this.workspaces.create(
         hash,
@@ -534,10 +598,7 @@ export class BuildQueue {
       hasOverlay = true;
     }
     if (request.defaults) {
-      const script = path.join(overlay, 'etc/uci-defaults/99-fwgen-defaults');
-      await mkdir(path.dirname(script), { recursive: true });
-      await writeFile(script, request.defaults);
-      await chmod(script, 0o755);
+      await writeInside(overlay, ['etc', 'uci-defaults', '99-fwgen-defaults'], request.defaults);
       hasOverlay = true;
     }
 
@@ -605,7 +666,7 @@ export class BuildQueue {
 
     const storeBytes = await directorySize(binDir);
     const finalDir = path.join(this.storeDir, hash);
-    await rm(finalDir, { recursive: true, force: true });
+    await removeTree(finalDir);
     await rename(binDir, finalDir);
 
     return {
@@ -706,8 +767,9 @@ export class BuildQueue {
 
   private async remove(hash: string): Promise<void> {
     this.jobs.delete(hash);
-    await rm(this.jobDir(hash), { recursive: true, force: true });
-    await rm(path.join(this.storeDir, hash), { recursive: true, force: true });
+    for (const dir of [this.jobDir(hash), path.join(this.storeDir, hash)]) {
+      await removeTree(dir).catch((err) => this.log.error({ err, dir }, 'could not remove an expired build'));
+    }
   }
 
   /** Expires old jobs, enforces the artifact store budget, and prunes caches. */

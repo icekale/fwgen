@@ -132,8 +132,6 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
     return reply.code(status).send(body);
   });
 
-  server.setNotFoundHandler((_req, reply) => reply.code(404).send({ status: 404, detail: 'Not found' }));
-
   server.addHook('onSend', async (_req, reply) => {
     reply.header('x-content-type-options', 'nosniff');
     reply.header('referrer-policy', 'no-referrer');
@@ -149,6 +147,12 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
       detail: 'Too many requests',
       retry_after: Math.ceil(context.ttl / 1000),
     }),
+  });
+  // Addresses that do not exist count against the same allowance; the plugin leaves them out by default.
+  void server.after(() => {
+    server.setNotFoundHandler({ preHandler: server.rateLimit() }, (_req, reply) =>
+      reply.code(404).send({ status: 404, detail: 'Not found' }),
+    );
   });
 
   void server.register(
@@ -259,7 +263,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
         }
 
         const profiles = await upstream.profiles(request.version, target, subtarget);
-        if (!profiles.profiles[request.profile]) {
+        if (!Object.hasOwn(profiles.profiles, request.profile)) {
           throw new HttpError(400, `Unsupported profile: ${request.profile}`);
         }
         await upstream.imagebuilder(request.version, target, subtarget);
@@ -269,31 +273,38 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
           stats.count('rejected');
           return new HttpError(status, detail, extra);
         };
-        if (queue.counts().pending >= cfg.maxPending) {
-          throw reject(529, 'The build queue is full; try again later');
-        }
         // A token with an allowance of its own is counted by itself, whatever address it comes from.
         const limited = auth.grant
           ? auth.grant.buildsPerHour === undefined
             ? undefined
             : { key: `token:${auth.grant.name}`, limit: auth.grant.buildsPerHour }
           : { key: client, limit: cfg.buildsPerHour };
-        if (!auth.trusted && queue.activeFor(client) >= cfg.maxPendingPerClient) {
-          throw reject(429, 'You already have builds in progress; wait for them to finish', { retry_after: 60 });
-        }
-        if (limited) {
-          const wait = quota.retryAfter(limited.key, Date.now(), limited.limit);
-          if (wait > 0) {
-            reply.header('retry-after', String(wait));
-            throw reject(429, 'Build limit reached; try again later', { retry_after: wait });
+        const checkLimits = (): void => {
+          if (queue.counts().pending >= cfg.maxPending) {
+            throw reject(529, 'The build queue is full; try again later');
           }
-        }
-        // Last, because a verification can be used only once: nothing after this turns the request away.
+          if (!auth.trusted && queue.activeFor(client) >= cfg.maxPendingPerClient) {
+            throw reject(429, 'You already have builds in progress; wait for them to finish', { retry_after: 60 });
+          }
+          if (limited) {
+            const wait = quota.retryAfter(limited.key, Date.now(), limited.limit);
+            if (wait > 0) {
+              reply.header('retry-after', String(wait));
+              throw reject(429, 'Build limit reached; try again later', { retry_after: wait });
+            }
+          }
+        };
+        checkLimits();
+        // After the limits, because a verification can be used only once: it should not be
+        // spent on a request that is turned away anyway.
         if (cfg.turnstile && !auth.trusted) {
           const given = req.headers['x-captcha-token'];
           if (!(await passedCaptcha(typeof given === 'string' ? given : '', req.ip))) {
             throw reject(403, 'Please complete the verification and try again', { captcha_required: true });
           }
+          // The verification took a moment, and requests sent together were all waiting in
+          // it: check again, now with nothing left to wait for before the build is counted.
+          checkLimits();
         }
 
         const job = queue.submit(hash, request, client);
@@ -347,7 +358,8 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
           async (admin) => {
             admin.addHook('onRequest', async (req, reply) => {
               reply.header('cache-control', 'no-store');
-              const client = clientId(req.ip);
+              // Guessing is counted per /48 for IPv6: a /64 each would hand one network 65,536 tries.
+              const client = clientId(req.ip, 3);
               const wait = adminFailures.retryAfter(client);
               if (wait > 0) {
                 reply.header('retry-after', String(wait));
@@ -434,10 +446,14 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
       dotfiles: 'deny',
       cacheControl: false,
       setHeaders: (res) => {
-        res.setHeader('content-type', 'application/octet-stream');
         res.setHeader('content-disposition', 'attachment');
         res.setHeader('cache-control', 'private, max-age=3600');
       },
+    });
+    // The plugin picks a content type by file name after setHeaders has run, so the
+    // generic one is put back here.
+    store.addHook('onSend', async (_req, reply) => {
+      if (reply.statusCode === 200 || reply.statusCode === 206) reply.header('content-type', 'application/octet-stream');
     });
   });
 

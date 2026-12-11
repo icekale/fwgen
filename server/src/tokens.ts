@@ -67,12 +67,25 @@ export function parseTokens(raw: unknown): Entry[] {
       grant.buildsPerHour = n as number;
     }
     if (e.expires !== undefined) {
-      const t = typeof e.expires === 'string' ? Date.parse(e.expires) : NaN;
+      const t = typeof e.expires === 'string' ? expiryOf(e.expires) : NaN;
       if (Number.isNaN(t)) fail(`${at}.expires`, 'must be a date such as 2027-01-31');
       grant.expires = t;
     }
     return grant;
   });
+}
+
+/**
+ * When a token with this "expires" value stops working. A bare date means the
+ * whole of that day (UTC) still counts; a full timestamp is taken as it is.
+ */
+export function expiryOf(value: string): number {
+  const text = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    const start = Date.parse(`${text}T00:00:00Z`);
+    return Number.isNaN(start) ? NaN : start + 24 * 3_600_000;
+  }
+  return Date.parse(text);
 }
 
 /** What the administrator asks for when creating a token. */
@@ -103,7 +116,7 @@ export function parseTokenSpec(body: unknown, now = Date.now()): TokenSpec {
     spec.buildsPerHour = n as number;
   }
   if (b.expires !== undefined && b.expires !== null) {
-    const t = typeof b.expires === 'string' ? Date.parse(b.expires) : NaN;
+    const t = typeof b.expires === 'string' ? expiryOf(b.expires) : NaN;
     if (Number.isNaN(t)) bad('expires: must be a date such as 2027-01-31 or a full timestamp');
     if (t <= now) bad('expires: must be in the future');
     spec.expires = t;
@@ -321,6 +334,14 @@ export class TokenStore {
       this.mtime = mtime;
     } catch (err) {
       if (strict) throw new Error(`FWGEN_TOKENS_FILE: ${errorMessage(err)}`);
+      // A file that is gone takes its tokens with it; one that is merely broken (half
+      // written, a typo) keeps the previous ones.
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        if (this.fromFile.length > 0) this.log.error({}, 'tokens file is gone; its tokens no longer work');
+        this.fromFile = [];
+        this.mtime = 0;
+        return;
+      }
       this.log.error({ err: errorMessage(err) }, 'tokens file could not be read; keeping the previous tokens');
     }
   }

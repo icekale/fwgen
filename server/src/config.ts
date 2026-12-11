@@ -139,6 +139,42 @@ function url(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
   return raw === '' ? '' : checkUrl(name, raw);
 }
 
+/**
+ * The addresses Cloudflare's edge connects from (https://www.cloudflare.com/ips/, as of
+ * December 2026), for "cloudflare" in FWGEN_TRUST_PROXY. With Cloudflare in front, the
+ * address just before the reverse proxy in X-Forwarded-For is Cloudflare's, and the
+ * visitor's is the one before that. A range missing here only means visitors arriving
+ * through it share one allowance.
+ *
+ * 2a06:98c0::/29 is on Cloudflare's list and deliberately not on this one: requests
+ * made by Cloudflare Workers arrive with an address from it (2a06:98c0:3600::103) as
+ * their visitor address, after whatever X-Forwarded-For the Worker chose to send.
+ * Trusting the range would let anyone with a Worker pick their own address.
+ */
+export const CLOUDFLARE_RANGES: readonly string[] = [
+  '173.245.48.0/20',
+  '103.21.244.0/22',
+  '103.22.200.0/22',
+  '103.31.4.0/22',
+  '141.101.64.0/18',
+  '108.162.192.0/18',
+  '190.93.240.0/20',
+  '188.114.96.0/20',
+  '197.234.240.0/22',
+  '198.41.128.0/17',
+  '162.158.0.0/15',
+  '104.16.0.0/13',
+  '104.24.0.0/14',
+  '172.64.0.0/13',
+  '131.0.72.0/22',
+  '2400:cb00::/32',
+  '2606:4700::/32',
+  '2803:f800::/32',
+  '2405:b500::/32',
+  '2405:8100::/32',
+  '2c0f:f248::/32',
+];
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const dataDir = path.resolve(str(env, 'FWGEN_DATA_DIR', './data'));
   // The data directory ends up inside make variables, which cannot represent
@@ -163,6 +199,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       adminDigest = Buffer.from(hashed[1]!.toLowerCase(), 'hex');
     } else {
       if (adminRaw.length < 12) throw new Error('FWGEN_ADMIN_PASSWORD must be at least 12 characters long');
+      // It travels in an HTTP header, which carries neither spaces nor anything beyond ASCII.
+      if (!/^[\x21-\x7e]+$/.test(adminRaw)) {
+        throw new Error('FWGEN_ADMIN_PASSWORD may only contain letters, digits and punctuation: no spaces, no non-ASCII characters');
+      }
       if (tokens.includes(adminRaw)) throw new Error('FWGEN_ADMIN_PASSWORD must not be one of FWGEN_TOKENS');
       adminDigest = createHash('sha256').update(adminRaw).digest();
     }
@@ -202,14 +242,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (!/^[a-z0-9_-]+$/.test(f)) throw new Error(`FWGEN_FEEDS: invalid feed name "${f}"`);
   }
 
-  const trustProxy = list(env, 'FWGEN_TRUST_PROXY', []);
-  for (const p of trustProxy) {
+  const trustProxy: string[] = [];
+  for (const p of list(env, 'FWGEN_TRUST_PROXY', [])) {
+    if (p === 'cloudflare') {
+      trustProxy.push(...CLOUDFLARE_RANGES);
+      continue;
+    }
     // A bare number (a hop count) is not accepted: the server would silently trust nobody.
     const ipv4 = /^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/;
     const ipv6 = /^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(\/\d{1,3})?$/;
     if (!/^(loopback|linklocal|uniquelocal)$/.test(p) && !ipv4.test(p) && !ipv6.test(p)) {
-      throw new Error(`FWGEN_TRUST_PROXY: "${p}" is not an address, CIDR range, or one of loopback/linklocal/uniquelocal`);
+      throw new Error(
+        `FWGEN_TRUST_PROXY: "${p}" is not an address, CIDR range, or one of loopback/linklocal/uniquelocal/cloudflare`,
+      );
     }
+    trustProxy.push(p);
   }
 
   const minVersion = str(env, 'FWGEN_MIN_VERSION', '24.10.0');
