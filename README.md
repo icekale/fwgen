@@ -87,3 +87,7 @@ docker compose up -d --build
 Docker 部署还没有验证，见[部署与运维](docs/deploy.md#构建隔离)。
 
 本项目与 ImmortalWrt、OpenWrt 官方没有隶属关系。刷机有风险，刷入前请确认固件与设备型号相符，并留好恢复手段。
+
+## 许可证
+
+[MIT](LICENSE)。生成的固件里的软件各有自己的许可证，以 ImmortalWrt 和各软件包为准。
