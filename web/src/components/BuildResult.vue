@@ -16,7 +16,8 @@ const backend = computed<Backend>(() => {
   const url = overview.value?.asu?.url;
   if (build.kind === 'asu' && url) return { kind: 'asu', url };
   const g = github.value;
-  if (build.kind === 'github' && g) return { kind: 'github', token: '', owner: g.owner, repo: g.repo, branch: g.branch };
+  const at = build.repo ?? g;
+  if (build.kind === 'github' && at) return { kind: 'github', token: '', owner: at.owner, repo: at.repo, branch: g?.branch ?? '' };
   return { kind: 'self', token: token.value };
 });
 

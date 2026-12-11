@@ -19,10 +19,12 @@ export const GITHUB_API = 'https://api.github.com';
 export const DEFAULT_REPO = 'fwgen-builder';
 /** workflow_dispatch 的输入总长上限是 65535 个字符，留一点余量。 */
 export const MAX_REQUEST_LENGTH = 60_000;
-/** 触发之后，运行要过一会儿才出现在列表里；这段时间内找不到不算丢失。 */
-const RUN_GRACE_MS = 90_000;
+/** 触发之后，运行要过一会儿才出现在列表里；从触发算起的这段时间内找不到不算丢失。 */
+const RUN_GRACE_MS = 5 * 60_000;
 const DISPATCH_ATTEMPTS = 6;
 const DISPATCH_RETRY_MS = 2500;
+/** 流程文件刚写进去的这段时间里，GitHub 可能还不认得它。 */
+const WORKFLOW_SETTLE_MS = 60_000;
 
 export interface GithubTarget {
   token: string;
@@ -61,12 +63,20 @@ function message(res: RawResponse): string {
 
 function toError(res: RawResponse): ApiError {
   const retry = Number(res.headers.get('Retry-After'));
-  return new ApiError(res.status, `GitHub: ${message(res)}`, Number.isFinite(retry) && retry > 0 ? retry : undefined);
+  const retryAfter = Number.isFinite(retry) && retry > 0 ? retry : undefined;
+  const text = message(res);
+  // 超出访问频率时 GitHub 也回 403；它过一会儿就好，和「令牌没有权限」不是一回事。
+  const limited =
+    res.status === 403 &&
+    (retryAfter !== undefined || res.headers.get('X-RateLimit-Remaining') === '0' || /rate limit/i.test(text));
+  return new ApiError(limited ? 429 : res.status, `GitHub: ${text}`, retryAfter);
 }
 
 function call(token: string, method: string, path: string, body?: unknown): Promise<RawResponse> {
   return raw(`${GITHUB_API}${path}`, {
     method,
+    // GitHub 的响应带 max-age=60，浏览器会拿缓存来应答轮询；这里每次都要最新的。
+    cache: 'no-store',
     headers: {
       Accept: 'application/vnd.github+json',
       Authorization: `Bearer ${token}`,
@@ -100,6 +110,46 @@ export function parseRepo(input: string, login: string): { owner: string; repo: 
   const [owner, repo] = parts.length === 1 ? [login, parts[0]!] : [parts[0]!, parts[1]!];
   if (parts.length > 2 || !NAME_RE.test(owner) || !NAME_RE.test(repo) || /^\.+$/.test(repo)) return null;
   return { owner, repo };
+}
+
+/** 各仓库的流程文件最近一次被写入的时间。 */
+const installedAt = new Map<string, number>();
+
+function repoKey(target: { owner: string; repo: string }): string {
+  return `${target.owner}/${target.repo}`.toLowerCase();
+}
+
+/**
+ * 让仓库里的构建流程文件和本站的一致：没有就放进去，不一样就替换。
+ * 返回是否写入了。写不进去时抛 ConnectError('workflowDenied')。
+ */
+async function installWorkflow(token: string, target: { owner: string; repo: string }): Promise<boolean> {
+  const wanted = workflowYaml();
+  const filePath = `${repoPath(target)}/contents/${WORKFLOW_PATH}`;
+  const existing = await call(token, 'GET', filePath);
+  let sha: string | undefined;
+  if (existing.status === 200 && isRecord(existing.json) && typeof existing.json.sha === 'string') {
+    sha = existing.json.sha;
+    let current = '';
+    try {
+      current = typeof existing.json.content === 'string' ? decodeBase64(existing.json.content) : '';
+    } catch {
+      current = '';
+    }
+    if (current === wanted) return false;
+  } else if (existing.status !== 404) {
+    throw toError(existing);
+  }
+  const put = await call(token, 'PUT', filePath, {
+    message: sha ? 'fwgen: update the build workflow' : 'fwgen: add the build workflow',
+    content: encodeBase64(wanted),
+    ...(sha ? { sha } : {}),
+  });
+  // 没有 workflow 权限的令牌写不了 .github/workflows 下的文件，GitHub 对此回 404 或 403。
+  if (put.status === 403 || put.status === 404) throw new ConnectError('workflowDenied', message(put));
+  if (put.status !== 200 && put.status !== 201) throw toError(put);
+  installedAt.set(repoKey(target), Date.now());
+  return true;
 }
 
 /**
@@ -137,34 +187,7 @@ export async function githubConnect(token: string, repoInput: string): Promise<G
   const owner = isRecord(info.json.owner) && typeof info.json.owner.login === 'string' ? info.json.owner.login : name.owner;
   const repo = typeof info.json.name === 'string' ? info.json.name : name.repo;
   const branch = typeof info.json.default_branch === 'string' ? info.json.default_branch : 'main';
-  const target = { owner, repo };
-
-  const wanted = workflowYaml();
-  const filePath = `${repoPath(target)}/contents/${WORKFLOW_PATH}`;
-  const existing = await call(token, 'GET', filePath);
-  let sha: string | undefined;
-  if (existing.status === 200 && isRecord(existing.json) && typeof existing.json.sha === 'string') {
-    sha = existing.json.sha;
-    let current = '';
-    try {
-      current = typeof existing.json.content === 'string' ? decodeBase64(existing.json.content) : '';
-    } catch {
-      current = '';
-    }
-    if (current === wanted) sha = 'same';
-  } else if (existing.status !== 404) {
-    throw toError(existing);
-  }
-  if (sha !== 'same') {
-    const put = await call(token, 'PUT', filePath, {
-      message: sha ? 'fwgen: update the build workflow' : 'fwgen: add the build workflow',
-      content: encodeBase64(wanted),
-      ...(sha ? { sha } : {}),
-    });
-    // 没有 workflow 权限的令牌写不了 .github/workflows 下的文件，GitHub 对此回 404 或 403。
-    if (put.status === 403 || put.status === 404) throw new ConnectError('workflowDenied', message(put));
-    if (put.status !== 200 && put.status !== 201) throw toError(put);
-  }
+  await installWorkflow(token, { owner, repo });
 
   return { login, owner, repo, branch, private: info.json.private === true, created };
 }
@@ -182,18 +205,20 @@ export function releaseTag(id: string): string {
 }
 
 interface RunEntry {
-  /** 第一次问起这个构建的时间。 */
-  since: number;
+  /** 本次会话里触发它的时间。 */
+  dispatchedAt?: number;
   runId?: number;
+  /** 已经报告过的进度；进度只往前走。 */
+  stage?: ImagebuilderStatus;
 }
 
 const runs = new Map<string, RunEntry>();
 
 function entryFor(target: GithubTarget, id: string): RunEntry {
-  const key = `${target.owner}/${target.repo}/${id}`.toLowerCase();
+  const key = `${repoKey(target)}/${id}`;
   let entry = runs.get(key);
   if (!entry) {
-    entry = { since: Date.now() };
+    entry = {};
     runs.set(key, entry);
   }
   return entry;
@@ -201,7 +226,10 @@ function entryFor(target: GithubTarget, id: string): RunEntry {
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** 触发一次构建。返回的 request_hash 就是这次构建的标识。 */
+/**
+ * 触发一次构建。返回的 request_hash 就是这次构建的标识。
+ * 触发前先核对仓库里的流程文件：本站更新之后，以前连接过的仓库里还是旧的那份。
+ */
 export async function githubDispatch(
   target: GithubTarget,
   request: BuildRequest,
@@ -212,17 +240,33 @@ export async function githubDispatch(
   if (payload.length > MAX_REQUEST_LENGTH) {
     throw new ApiError(400, `The build request is too long for GitHub (${payload.length} characters)`);
   }
+  try {
+    await installWorkflow(target.token, target);
+  } catch (error) {
+    if (!(error instanceof ConnectError)) throw error;
+    throw new ApiError(
+      403,
+      `GitHub: the build workflow in ${target.owner}/${target.repo} could not be updated (${error.message}). ` +
+        'Reconnect GitHub to check the token and the repository.',
+    );
+  }
   const id = newBuildId();
   const path = `${repoPath(target)}/actions/workflows/${WORKFLOW_FILE}/dispatches`;
   const body = { ref: target.branch, inputs: { request_id: id, request: payload } };
   let res = await call(target.token, 'POST', path, body);
-  // 流程文件刚放进去时，GitHub 要过几秒才认得它。
-  for (let attempt = 1; attempt < DISPATCH_ATTEMPTS && (res.status === 404 || res.status === 422); attempt++) {
+  // 流程文件刚放进去时，GitHub 要过几秒才认得它，这期间会回 404 或 422。
+  // 其它时候这两个状态是真的出错（仓库没了、Actions 被停用），不必等。
+  const settling = (): boolean => Date.now() - (installedAt.get(repoKey(target)) ?? 0) < WORKFLOW_SETTLE_MS;
+  for (
+    let attempt = 1;
+    attempt < DISPATCH_ATTEMPTS && (res.status === 404 || res.status === 422) && settling();
+    attempt++
+  ) {
     await wait(retryMs);
     res = await call(target.token, 'POST', path, body);
   }
   if (res.status !== 204 && res.status !== 200) throw toError(res);
-  entryFor(target, id);
+  entryFor(target, id).dispatchedAt = Date.now();
   return { status: 202, detail: 'queued', imagebuilder_status: 'queued', request_hash: id };
 }
 
@@ -233,10 +277,23 @@ const STEP_STAGE: Record<string, ImagebuilderStatus> = {
   [STEP_PUBLISH]: 'building_image',
 };
 
+const STAGE_ORDER: ImagebuilderStatus[] = ['queued', 'init', 'download_imagebuilder', 'validate_manifest', 'building_image'];
+
 interface Step {
   name: string;
   status: string;
   conclusion: string | null;
+}
+
+/** 进度：已经开始的步骤里最靠后的那个。两个步骤之间、或收尾的步骤里，也不会退回去。 */
+function stageOf(steps: Step[]): ImagebuilderStatus {
+  let stage: ImagebuilderStatus = 'init';
+  for (const step of steps) {
+    const mapped = STEP_STAGE[step.name];
+    const started = step.status === 'in_progress' || (step.status === 'completed' && step.conclusion !== 'skipped');
+    if (mapped && started) stage = mapped;
+  }
+  return stage;
 }
 
 interface Job {
@@ -301,8 +358,11 @@ async function releaseResult(target: GithubTarget, id: string): Promise<BuildRes
   return { ...(result as Partial<BuildResponse>), status: 200, detail: 'done', request_hash: id, bin_dir: tag };
 }
 
-/** 一次构建现在的状态，形状和自建后端的轮询结果一样。找不到时抛 404。 */
-export async function githubBuildStatus(target: GithubTarget, id: string): Promise<BuildResponse> {
+/**
+ * 一次构建现在的状态，形状和自建后端的轮询结果一样。找不到时抛 404。
+ * dispatchedAt 是页面记下的触发时间（刷新页面之后靠它知道这次构建刚触发不久）。
+ */
+export async function githubBuildStatus(target: GithubTarget, id: string, dispatchedAt?: number): Promise<BuildResponse> {
   if (!target.token || !BUILD_ID_RE.test(id)) throw new ApiError(404, 'Unknown build');
   const entry = entryFor(target, id);
   const base = repoPath(target);
@@ -320,7 +380,9 @@ export async function githubBuildStatus(target: GithubTarget, id: string): Promi
       // 比较早的构建可能已经不在最近的运行里了，但它的 Release 还在。
       const published = await releaseResult(target, id);
       if (published) return published;
-      if (Date.now() - entry.since < RUN_GRACE_MS) {
+      // 只有确实触发过的构建才等；没见过的标识（写错的、早就清掉的）直接说找不到。
+      const since = entry.dispatchedAt ?? dispatchedAt;
+      if (since !== undefined && Date.now() - since < RUN_GRACE_MS) {
         return { status: 202, detail: 'queued', imagebuilder_status: 'queued', request_hash: id };
       }
       throw new ApiError(404, 'Unknown build');
@@ -338,9 +400,10 @@ export async function githubBuildStatus(target: GithubTarget, id: string): Promi
     let stage: ImagebuilderStatus = 'queued';
     if (run.status === 'in_progress') {
       const job = await firstJob(target, entry.runId);
-      const current = job?.steps.find((step) => step.status === 'in_progress');
-      stage = (current && STEP_STAGE[current.name]) || 'init';
+      stage = job ? stageOf(job.steps) : 'init';
     }
+    if (entry.stage && STAGE_ORDER.indexOf(entry.stage) > STAGE_ORDER.indexOf(stage)) stage = entry.stage;
+    entry.stage = stage;
     return { ...common, status: 202, detail: String(run.status), imagebuilder_status: stage };
   }
 
@@ -371,7 +434,8 @@ export function githubImageUrl(target: { owner: string; repo: string }, tag: str
   return `https://github.com/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
 }
 
-/** 仅供测试：忘掉记下的运行。 */
+/** 仅供测试：忘掉记下的运行和流程文件的写入时间。 */
 export function resetGithubRuns(): void {
   runs.clear();
+  installedAt.clear();
 }

@@ -16,7 +16,15 @@ export type BuildPhase =
   | 'done'
   | 'failed'
   /** request_hash 不存在或已过期。 */
-  | 'notfound';
+  | 'notfound'
+  /** GitHub 上的构建，但现在没有能用的令牌（没连接、过期、被撤销）。 */
+  | 'unauthorized';
+
+/** GitHub 上的一次构建所在的仓库。它写在构建的地址里，所以换了连接的仓库之后旧地址还能用。 */
+export interface BuildRepo {
+  owner: string;
+  repo: string;
+}
 
 export interface SubmitError {
   status: number;
@@ -38,6 +46,8 @@ export interface BuildState {
   phase: BuildPhase;
   kind: BackendKind;
   hash: string;
+  /** 仅 GitHub：构建所在的仓库；老地址里没有它，那时用当前连接的仓库。 */
+  repo: BuildRepo | null;
   response: BuildResponse | null;
   submitError: SubmitError | null;
   /** 轮询遇到网络错误、正在重试。 */
@@ -53,6 +63,7 @@ export const build = reactive<BuildState>({
   phase: 'idle',
   kind: 'self',
   hash: '',
+  repo: null,
   response: null,
   submitError: null,
   netError: false,
@@ -113,7 +124,9 @@ function backendFor(kind: BackendKind): Backend | null {
   if (kind === 'self') return { kind: 'self', token: token.value };
   if (kind === 'github') {
     const g = github.value;
-    return g ? { kind: 'github', token: g.token, owner: g.owner, repo: g.repo, branch: g.branch } : null;
+    if (!g) return null;
+    const at = build.repo ?? g;
+    return { kind: 'github', token: g.token, owner: at.owner, repo: at.repo, branch: g.branch };
   }
   const url = overview.value?.asu?.url;
   return url ? { kind: 'asu', url } : null;
@@ -121,11 +134,26 @@ function backendFor(kind: BackendKind): Backend | null {
 
 // ---------------------------------------------------------------- 地址栏
 
-const HASH_RE = /^#\/build\/(self|asu|github)\/([A-Za-z0-9_-]{6,128})$/;
+const HASH_RE = /^#\/build\/(self|asu)\/([A-Za-z0-9_-]{6,128})$/;
+const GITHUB_NAME = '[A-Za-z0-9][A-Za-z0-9._-]{0,99}';
+const GITHUB_HASH_RE = new RegExp(`^#/build/github/(?:(${GITHUB_NAME})/(${GITHUB_NAME})/)?([0-9a-f]{16})$`);
 
-export function parseLocationHash(hash: string): { kind: BackendKind; hash: string } | null {
+export function parseLocationHash(hash: string): { kind: BackendKind; hash: string; repo?: BuildRepo } | null {
   const m = HASH_RE.exec(hash);
-  return m ? { kind: m[1] as BackendKind, hash: m[2] } : null;
+  if (m) return { kind: m[1] as BackendKind, hash: m[2] };
+  const g = GITHUB_HASH_RE.exec(hash);
+  if (!g) return null;
+  return g[1] && g[2] ? { kind: 'github', hash: g[3], repo: { owner: g[1], repo: g[2] } } : { kind: 'github', hash: g[3] };
+}
+
+function buildAddress(): string {
+  const at = build.kind === 'github' && build.repo ? `${build.repo.owner}/${build.repo.repo}/` : '';
+  return `#/build/${build.kind}/${at}${build.hash}`;
+}
+
+function sameRepo(a: BuildRepo | null, b: BuildRepo | null): boolean {
+  if (!a || !b) return a === b;
+  return `${a.owner}/${a.repo}`.toLowerCase() === `${b.owner}/${b.repo}`.toLowerCase();
 }
 
 function setLocationHash(value: string): void {
@@ -190,11 +218,11 @@ async function tick(gen: number, failures: number): Promise<void> {
   if (gen !== generation) return;
   const target = backendFor(build.kind);
   if (!target) {
-    build.phase = 'notfound';
+    build.phase = build.kind === 'github' ? 'unauthorized' : 'notfound';
     return;
   }
   try {
-    const response = await getBuild(target, build.hash);
+    const response = await getBuild(target, build.hash, build.summary?.at);
     if (gen !== generation) return;
     apply(gen, response);
     await pullLog(gen);
@@ -211,6 +239,11 @@ async function tick(gen: number, failures: number): Promise<void> {
       build.phase = 'notfound';
       return;
     }
+    // GitHub 不认这个令牌：重试也没用，要用户重新连接。（访问太频繁是 429，不在此列。）
+    if (build.kind === 'github' && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+      build.phase = 'unauthorized';
+      return;
+    }
     // 网络错误、超时、网关错误等：退避后继续轮询。
     build.netError = true;
     const delay = Math.min(POLL_MS[build.kind] * 2 ** Math.min(failures, 4), MAX_RETRY_MS);
@@ -218,7 +251,7 @@ async function tick(gen: number, failures: number): Promise<void> {
   }
 }
 
-function begin(kind: BackendKind, hash: string): number {
+function begin(kind: BackendKind, hash: string, repo: BuildRepo | null = null): number {
   stopTimer();
   generation++;
   logOffset = 0;
@@ -226,6 +259,7 @@ function begin(kind: BackendKind, hash: string): number {
   sawPending = false;
   build.kind = kind;
   build.hash = hash;
+  build.repo = kind === 'github' ? repo : null;
   build.response = null;
   build.submitError = null;
   build.netError = false;
@@ -237,7 +271,7 @@ function begin(kind: BackendKind, hash: string): number {
 /** 提交构建。出错（400/401/403/429/529/网络）时留在表单页并记录 submitError。 */
 export async function submitBuild(request: BuildRequest): Promise<void> {
   const target = currentBackend.value;
-  const gen = begin(target.kind, '');
+  const gen = begin(target.kind, '', target.kind === 'github' ? { owner: target.owner, repo: target.repo } : null);
   build.phase = 'submitting';
   build.lastRequest = request;
   build.summary = {
@@ -259,7 +293,7 @@ export async function submitBuild(request: BuildRequest): Promise<void> {
     build.hash = response.request_hash;
     saveSummary(summaryKey(target.kind, build.hash), build.summary);
     apply(gen, response);
-    setLocationHash(`#/build/${target.kind}/${build.hash}`);
+    setLocationHash(buildAddress());
     await pullLog(gen);
     if (gen === generation && response.status === 202) schedule(gen, POLL_MS[target.kind], 0);
   } catch (error) {
@@ -285,13 +319,21 @@ export async function submitBuild(request: BuildRequest): Promise<void> {
 }
 
 /** 按地址栏里的 hash 恢复一个已有的构建。 */
-export function resumeBuild(kind: BackendKind, hash: string): void {
+export function resumeBuild(kind: BackendKind, hash: string, repo: BuildRepo | null = null): void {
   const active = build.phase === 'running' || build.phase === 'done' || build.phase === 'failed';
-  if (active && build.kind === kind && build.hash === hash) return;
-  const gen = begin(kind, hash);
+  if (active && build.kind === kind && build.hash === hash && (kind !== 'github' || sameRepo(build.repo, repo))) return;
+  const gen = begin(kind, hash, repo);
   build.phase = 'running';
   build.lastRequest = null;
   build.summary = readSummaries()[summaryKey(kind, hash)] ?? null;
+  void tick(gen, 0);
+}
+
+/** 连接好（或换了）GitHub 令牌之后，接着看刚才因为令牌看不了的那次构建。 */
+export function recheckBuild(): void {
+  if (build.phase !== 'unauthorized') return;
+  const gen = begin(build.kind, build.hash, build.repo);
+  build.phase = 'running';
   void tick(gen, 0);
 }
 
@@ -301,6 +343,7 @@ export function leaveBuild(): void {
   generation++;
   build.phase = 'idle';
   build.hash = '';
+  build.repo = null;
   build.response = null;
   build.netError = false;
   build.log = '';
@@ -316,7 +359,7 @@ export async function retryBuild(): Promise<void> {
 export function syncFromLocation(): void {
   const parsed = parseLocationHash(location.hash);
   if (parsed) {
-    resumeBuild(parsed.kind, parsed.hash);
+    resumeBuild(parsed.kind, parsed.hash, parsed.repo ?? null);
   } else if (build.phase !== 'idle' && build.phase !== 'submitting') {
     leaveBuild();
   }

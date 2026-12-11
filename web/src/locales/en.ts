@@ -303,6 +303,12 @@ const en: Record<keyof typeof zh, string> = {
     'The official ASU has no live log. The full log is shown when the build finishes.',
   'progress.netRetry': 'Network problem, retrying…',
   'progress.notFound': 'This build was not found. It may have expired.',
+  'progress.githubNeeded': 'This build runs on GitHub Actions. Connect GitHub to see it.',
+  'progress.githubDenied':
+    'GitHub did not accept the current token: it may have expired, been revoked, or lack access to this repository. The build shows again once you reconnect.',
+  'progress.githubRepo': ' Repository: {repo}',
+  'progress.githubReconnect': 'Reconnect GitHub',
+  'progress.tryAgain': 'Try again',
   'progress.back': 'Back to options',
   'progress.retryBuild': 'Build again',
 

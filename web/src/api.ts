@@ -145,8 +145,9 @@ export async function postBuild(
   return toBuildResponse(res);
 }
 
-export async function getBuild(backend: Backend, hash: string): Promise<BuildResponse> {
-  if (backend.kind === 'github') return githubBuildStatus(backend, hash);
+/** startedAt：页面记下的提交时间，GitHub 后端用它判断「刚触发、运行还没出现」。 */
+export async function getBuild(backend: Backend, hash: string, startedAt?: number): Promise<BuildResponse> {
+  if (backend.kind === 'github') return githubBuildStatus(backend, hash, startedAt);
   const res = await raw(`${backendBase(backend)}/api/v1/build/${encodeURIComponent(hash)}`, {
     headers: backendHeaders(backend),
   });

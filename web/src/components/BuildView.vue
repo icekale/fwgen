@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import { build, leaveBuild, retryBuild } from '../build';
+import { computed, watch } from 'vue';
+import { build, leaveBuild, recheckBuild, retryBuild } from '../build';
 import { t } from '../i18n';
+import { github, githubDialogOpen, overview } from '../state';
 import BuildProgress from './BuildProgress.vue';
 import BuildResult from './BuildResult.vue';
 
@@ -10,6 +11,12 @@ const failure = computed(() => build.response);
 const fallbackLog = computed(() =>
   !failure.value?.stdout && !failure.value?.stderr ? build.log : '',
 );
+
+const repoName = computed(() => (build.repo ? `${build.repo.owner}/${build.repo.repo}` : ''));
+// 令牌一换好就接着看。
+watch(github, (now) => {
+  if (now) recheckBuild();
+});
 </script>
 
 <template>
@@ -49,6 +56,20 @@ const fallbackLog = computed(() =>
       <pre v-if="fallbackLog" class="code log" tabindex="0">{{ fallbackLog }}</pre>
     </section>
   </template>
+
+  <section v-else-if="build.phase === 'unauthorized'" class="card">
+    <p class="alert warn" role="alert">
+      {{ t(github ? 'progress.githubDenied' : 'progress.githubNeeded') }}
+      <template v-if="repoName">{{ t('progress.githubRepo', { repo: repoName }) }}</template>
+    </p>
+    <div class="result-head">
+      <button v-if="overview?.github?.enabled" type="button" class="btn primary" @click="githubDialogOpen = true">
+        {{ t(github ? 'progress.githubReconnect' : 'github.connect') }}
+      </button>
+      <button v-if="github" type="button" class="btn" @click="recheckBuild">{{ t('progress.tryAgain') }}</button>
+      <button type="button" class="btn" @click="leaveBuild">{{ t('progress.back') }}</button>
+    </div>
+  </section>
 
   <section v-else-if="build.phase === 'notfound'" class="card">
     <p class="alert warn" role="alert">{{ t('progress.notFound') }}</p>

@@ -241,11 +241,13 @@ PY
     echo "Would publish $tag with ${#assets[@]} files"
     return
   fi
-  gh release create "$tag" --title "$PROFILE $VERSION ($id)" --notes-file "$WORK/notes.md" "${assets[@]}"
+  # Never the repository's "Latest release": the repository may have releases of its own.
+  gh release create "$tag" --latest=false --title "$PROFILE $VERSION ($id)" --notes-file "$WORK/notes.md" "${assets[@]}"
 
-  # Keep the ten newest builds.
+  # Keep the ten newest builds. Only tags of the exact form this script creates count,
+  # so that other releases in the repository are never touched.
   gh release list --limit 200 --json tagName,createdAt \
-    --jq '[.[] | select(.tagName | startswith("fwgen-"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+    --jq '[.[] | select(.tagName | test("^fwgen-[0-9a-f]{16}$"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
     while read -r old; do
       gh release delete "$old" --yes --cleanup-tag || true
     done

@@ -89,6 +89,100 @@ it('recognises the address of a build on GitHub Actions', async () => {
   const { parseLocationHash } = await import('../src/build');
   expect(parseLocationHash('#/build/github/0123456789abcdef')).toEqual({ kind: 'github', hash: '0123456789abcdef' });
   expect(parseLocationHash('#/build/gitlab/0123456789abcdef')).toBeNull();
+  // 新地址带着仓库。
+  expect(parseLocationHash('#/build/github/alice/fw.builds/0123456789abcdef')).toEqual({
+    kind: 'github',
+    hash: '0123456789abcdef',
+    repo: { owner: 'alice', repo: 'fw.builds' },
+  });
+  for (const bad of ['#/build/github/alice/0123456789abcdef', '#/build/github/a/b/c/0123456789abcdef', '#/build/github/a/b/xyz', '#/build/github/a/../0123456789abcdef']) {
+    expect(parseLocationHash(bad), bad).toBeNull();
+  }
+});
+
+describe('builds on GitHub Actions', () => {
+  const ID = '0123456789abcdef';
+  const API = 'https://api.github.com/repos/alice/fw';
+  const runsUrl = `${API}/actions/workflows/fwgen-build.yml/runs?event=workflow_dispatch&per_page=30`;
+  const githubCalls = () => server.calls.filter((call) => call.url.startsWith('https://api.github.com/'));
+
+  function connect(repo = 'fw'): void {
+    state.setGithub({ token: 't', login: 'alice', owner: 'alice', repo, branch: 'main', private: true, created: false });
+  }
+
+  function running(): void {
+    server.on('GET', runsUrl, () => ({ body: { workflow_runs: [{ id: 7, display_title: `fwgen ${ID}` }] } }));
+    server.on('GET', `${API}/actions/runs/7`, () => ({ body: { status: 'queued', html_url: 'https://github.com/alice/fw/actions/runs/7' } }));
+  }
+
+  it('puts the repository into the address of a new build', async () => {
+    const { workflowYaml } = await import('../src/github/workflow');
+    const { overviewFixture } = await import('./helpers');
+    state.overview.value = { ...overviewFixture(), github: { enabled: true } };
+    state.form.backend = 'github';
+    connect();
+    server.on('GET', `${API}/contents/.github/workflows/fwgen-build.yml`, () => ({
+      body: { sha: 'abc', content: btoa(String.fromCharCode(...new TextEncoder().encode(workflowYaml()))) },
+    }));
+    server.on('POST', `${API}/actions/workflows/fwgen-build.yml/dispatches`, () => ({ status: 204, body: null }));
+    server.on('GET', runsUrl, () => ({ body: { workflow_runs: [] } }));
+    await build.submitBuild(request);
+    expect(build.build.submitError).toBeNull();
+    expect(build.build.phase).toBe('running');
+    expect(build.build.repo).toEqual({ owner: 'alice', repo: 'fw' });
+    expect(location.hash).toBe(`#/build/github/alice/fw/${build.build.hash}`);
+    // 运行还没出现在列表里：刚触发的，接着等。
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(build.build.phase).toBe('running');
+  });
+
+  it('keeps following a build in its own repository after another one is connected', async () => {
+    connect('other');
+    running();
+    location.hash = `#/build/github/alice/fw/${ID}`;
+    build.syncFromLocation();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(build.build.phase).toBe('running');
+    expect(build.build.response?.log_url).toBe('https://github.com/alice/fw/actions/runs/7');
+    expect(githubCalls().length).toBeGreaterThan(0);
+    expect(githubCalls().every((call) => call.url.startsWith(`${API}/`))).toBe(true);
+  });
+
+  it('asks for the token instead of retrying when GitHub does not accept it', async () => {
+    connect();
+    server.on('GET', runsUrl, () => ({ status: 401, body: { message: 'Bad credentials' } }));
+    build.resumeBuild('github', ID, { owner: 'alice', repo: 'fw' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(build.build.phase).toBe('unauthorized');
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(githubCalls()).toHaveLength(1);
+
+    // 换好令牌之后接着看这次构建。
+    running();
+    build.recheckBuild();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(build.build.phase).toBe('running');
+    expect(build.build.repo).toEqual({ owner: 'alice', repo: 'fw' });
+  });
+
+  it('says a connection is needed when there is none, without asking GitHub anything', async () => {
+    build.resumeBuild('github', ID, { owner: 'alice', repo: 'fw' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(build.build.phase).toBe('unauthorized');
+    expect(githubCalls()).toHaveLength(0);
+  });
+
+  it('keeps polling through a rate limit', async () => {
+    connect();
+    server.on('GET', runsUrl, () => ({ status: 403, body: { message: 'API rate limit exceeded' } }));
+    build.resumeBuild('github', ID, { owner: 'alice', repo: 'fw' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(build.build.phase).toBe('running');
+    expect(build.build.netError).toBe(true);
+    running();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(build.build.netError).toBe(false);
+  });
 });
 
 describe('parseLocationHash', () => {

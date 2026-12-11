@@ -292,6 +292,12 @@ export default {
   'progress.noLiveLog': '官方 ASU 不提供实时日志，构建结束后会显示完整日志。',
   'progress.netRetry': '网络异常，正在重试…',
   'progress.notFound': '找不到这个构建，可能已经过期。',
+  'progress.githubNeeded': '这次构建在 GitHub Actions 上进行，连接 GitHub 之后才能查看。',
+  'progress.githubDenied':
+    'GitHub 没有接受当前的令牌：它可能已经过期、被撤销，或者没有这个仓库的权限。重新连接之后会接着显示这次构建。',
+  'progress.githubRepo': '仓库：{repo}',
+  'progress.githubReconnect': '重新连接 GitHub',
+  'progress.tryAgain': '再试一次',
   'progress.back': '返回定制',
   'progress.retryBuild': '重新构建',
 

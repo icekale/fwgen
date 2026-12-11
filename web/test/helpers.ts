@@ -7,10 +7,12 @@ export interface RecordedCall {
   method: string;
   headers: Record<string, string>;
   body: unknown;
+  /** fetch 的 cache 选项。 */
+  cache?: string;
 }
 
 /** 返回响应；想模拟网络错误就直接 throw。 */
-export type Handler = (call: RecordedCall) => { status?: number; body: unknown };
+export type Handler = (call: RecordedCall) => { status?: number; body: unknown; headers?: Record<string, string> };
 
 export interface FakeServer {
   calls: RecordedCall[];
@@ -47,7 +49,7 @@ export function installFetch(): FakeServer {
         body = init.body;
       }
     }
-    const call: RecordedCall = { url, method, headers, body };
+    const call: RecordedCall = { url, method, headers, body, cache: init.cache };
     calls.push(call);
 
     const handler = routes.get(`${method} ${url}`);
@@ -61,7 +63,7 @@ export function installFetch(): FakeServer {
     // 204 不能带响应体。
     if (result.status === 204) return new Response(null, { status: 204 });
     const payload = typeof result.body === 'string' ? result.body : JSON.stringify(result.body);
-    return new Response(payload, { status: result.status ?? 200 });
+    return new Response(payload, { status: result.status ?? 200, headers: result.headers });
   });
 
   return server;

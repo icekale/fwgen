@@ -22,6 +22,7 @@ import {
   consumeShareHash,
   form,
   github,
+  githubDialogOpen,
   imported,
   isGithub,
   isSelf,
@@ -36,7 +37,6 @@ import {
 } from './state';
 
 const tokenOpen = ref(false);
-const githubOpen = ref(false);
 
 // 英文界面优先用站点配置的英文标题，没有配置时退回中文标题。
 const siteTitle = computed(() => {
@@ -160,10 +160,10 @@ watch(imported, (notice) => {
         <p>{{ t('github.hint') }}</p>
         <p v-if="github">
           {{ t('github.connected', { repo: `${github.owner}/${github.repo}` }) }}
-          <button type="button" class="link" @click="githubOpen = true">{{ t('github.settings') }}</button>
+          <button type="button" class="link" @click="githubDialogOpen = true">{{ t('github.settings') }}</button>
         </p>
         <p v-else>
-          <button type="button" class="btn primary small" @click="githubOpen = true">
+          <button type="button" class="btn primary small" @click="githubDialogOpen = true">
             {{ t('github.connect') }}
           </button>
         </p>
@@ -218,5 +218,5 @@ watch(imported, (notice) => {
   </footer>
 
   <TokenDialog :open="tokenOpen" @close="tokenOpen = false" />
-  <GithubDialog v-if="overview?.github?.enabled" :open="githubOpen" @close="githubOpen = false" />
+  <GithubDialog v-if="overview?.github?.enabled" :open="githubDialogOpen" @close="githubDialogOpen = false" />
 </template>

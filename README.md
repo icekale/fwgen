@@ -118,16 +118,19 @@ FWGEN_UPSTREAM_URL=https://downloads.immortalwrt.org,https://mirror.nju.edu.cn/i
 
 - **令牌不经过本站。** 它只保存在访客的浏览器里，由浏览器直接发给 `api.github.com`。
 - **连接时做的事**：核对令牌；在访客账号下找名为 `fwgen-builder` 的仓库（名字可改），没有就新建一个**私有**仓库；
-  把构建流程文件 `.github/workflows/fwgen-build.yml` 放进去。流程文件随本站更新，下次连接时自动替换。
+  把构建流程文件 `.github/workflows/fwgen-build.yml` 放进去。流程文件随本站更新：每次构建前页面都会核对仓库里的那份，不一致就替换。
 - **令牌需要的权限**：经典令牌要 `repo` 和 `workflow`。细粒度令牌不能自动建仓库，要先手工建好，
   再授予该仓库 Actions、Contents、Workflows 的读写权限。
 - **构建过程**和自建后端一样：从 `downloads.immortalwrt.org` 下载 ImageBuilder，校验 ImmortalWrt 的签名和校验和，
-  再生成固件。结果发布成仓库里的一个 Release（标签 `fwgen-<标识>`），只保留最近 10 次。
+  再生成固件。结果发布成仓库里的一个 Release（标签 `fwgen-<标识>`），只保留最近 10 次；
+  清理时只动标签形如 `fwgen-<16 位十六进制>` 的 Release，仓库里别的发布不受影响，构建也不会成为仓库的「Latest release」。
 - **支持的选项**：官方源里的软件包、首次启动脚本、根分区大小、x86 的镜像选项。第三方软件源和自定义文件包不支持。
 - **私有仓库**：下载固件前要在浏览器里登录 GitHub。私有仓库的 Actions 用的是账号的免费额度（免费账号每月 2000 分钟，
   一次构建约 3 到 5 分钟）；公开仓库不限额度，但固件所有人都能下载，其中包括写进去的宽带和 WiFi 密码，页面上会提醒。
 - 构建请求（含首次启动脚本）是作为运行的输入交给 GitHub 的，流程从不把它打印到日志里。
 - 页面上看不到实时日志，但有到 GitHub 运行页面的链接；失败原因会显示在页面上。
+- 构建页面的地址里带着仓库名（`#/build/github/<所有者>/<仓库>/<标识>`），以后换了连接的仓库，旧地址仍然指向原来的仓库。
+  查看它需要一个看得到该仓库的令牌；令牌失效时页面会提示重新连接。
 
 不想提供这个功能时设 `FWGEN_GITHUB_ACTIONS=false`。构建脚本在 `web/src/github/build.sh`，可以在本机直接运行，
 用法见文件开头和「测试」一节。

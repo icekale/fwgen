@@ -492,6 +492,30 @@ describe('additions', () => {
     expect(html).not.toContain('请先修正以下问题');
   });
 
+  it('downloads from the repository the build ran in, and asks for the token when it is missing', async () => {
+    await withX86();
+    // 现在连的是另一个仓库。
+    state.setGithub({ token: 't', login: 'alice', owner: 'alice', repo: 'other', branch: 'main', private: true, created: false });
+    build.build.hash = HASH;
+    build.build.kind = 'github';
+    build.build.repo = { owner: 'alice', repo: 'fw' };
+    build.build.phase = 'done';
+    build.build.response = { ...doneResponse, bin_dir: 'fwgen-0123456789abcdef' };
+    let html = await render();
+    expect(html).toContain('href="https://github.com/alice/fw/releases/download/fwgen-0123456789abcdef/');
+    expect(html).not.toContain('github.com/alice/other/');
+
+    build.build.phase = 'unauthorized';
+    html = await render();
+    expect(html).toContain('GitHub 没有接受当前的令牌');
+    expect(html).toContain('仓库：alice/fw');
+
+    state.setGithub(null);
+    html = await render();
+    expect(html).toContain('连接 GitHub 之后才能查看');
+    expect(html).not.toContain('GitHub 没有接受当前的令牌');
+  });
+
   it('points to the run on GitHub while building there and when it fails', async () => {
     await withX86();
     state.setGithub({ token: 't', login: 'alice', owner: 'alice', repo: 'fw', branch: 'main', private: true, created: false });

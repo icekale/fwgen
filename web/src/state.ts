@@ -236,6 +236,9 @@ function loadGithub(): GithubSettings | null {
 
 export const github = ref<GithubSettings | null>(loadGithub());
 
+/** 「连接 GitHub」对话框是否打开。 */
+export const githubDialogOpen = ref(false);
+
 export function setGithub(value: GithubSettings | null): void {
   github.value = value;
   storageSet(GITHUB_KEY, value ? JSON.stringify(value) : null);

@@ -81,6 +81,13 @@ describe('workflow file', () => {
     }
     expect(yaml).toMatch(/permissions:\n {2}contents: write\n/);
   });
+
+  it('only cleans up the releases it made itself, and never becomes the latest release', () => {
+    // 用户连的可能是一个已有的仓库，里面有他自己的 fwgen-1.0 之类的发布。
+    expect(yaml).toContain('select(.tagName | test("^fwgen-[0-9a-f]{16}$"))');
+    expect(yaml).not.toContain('startswith(');
+    expect(yaml).toContain('gh release create "$tag" --latest=false ');
+  });
 });
 
 describe('parseRepo', () => {
@@ -126,6 +133,8 @@ describe('githubConnect', () => {
     // 令牌只发给 GitHub。
     expect(server.calls.every((call) => call.url.startsWith(`${GITHUB_API}/`))).toBe(true);
     expect(server.calls.every((call) => call.headers.authorization === `Bearer ${TOKEN}`)).toBe(true);
+    // GitHub 的响应允许缓存一分钟，浏览器会用缓存应答；每个请求都要绕开它。
+    expect(server.calls.every((call) => call.cache === 'no-store')).toBe(true);
   });
 
   it('leaves an up-to-date workflow alone and replaces an outdated one', async () => {
@@ -173,13 +182,22 @@ describe('githubConnect', () => {
 
 describe('githubDispatch', () => {
   const url = `${REPO}/actions/workflows/fwgen-build.yml/dispatches`;
+  const fileUrl = `${REPO}/contents/${WORKFLOW_PATH}`;
+  const dispatches = () => server.calls.filter((call) => call.url === url);
+
+  /** 仓库里已经有和本站一致的流程文件。 */
+  function installed(): void {
+    server.on('GET', fileUrl, () => ({ body: { sha: 'abc', content: base64(workflowYaml()) } }));
+  }
 
   it('starts a run on the default branch with the request and a fresh identifier', async () => {
+    installed();
     server.on('POST', url, () => ({ status: 204, body: null }));
     const response = await githubDispatch(TARGET, REQUEST);
     expect(response).toMatchObject({ status: 202, imagebuilder_status: 'queued' });
     expect(response.request_hash).toMatch(/^[0-9a-f]{16}$/);
-    const sent = server.calls[0]?.body as { ref: string; inputs: { request_id: string; request: string } };
+    expect(server.calls.some((call) => call.method === 'PUT')).toBe(false);
+    const sent = dispatches()[0]?.body as { ref: string; inputs: { request_id: string; request: string } };
     expect(sent.ref).toBe('main');
     expect(sent.inputs.request_id).toBe(response.request_hash);
     expect(JSON.parse(sent.inputs.request)).toEqual(REQUEST);
@@ -188,14 +206,45 @@ describe('githubDispatch', () => {
     expect(again.request_hash).not.toBe(response.request_hash);
   });
 
+  it('brings the workflow up to date first: an earlier connection left the old one there', async () => {
+    server.on('GET', fileUrl, () => ({ body: { sha: 'old', content: base64('name: old\n') } }));
+    server.on('PUT', fileUrl, () => ({ body: {} }));
+    server.on('POST', url, () => ({ status: 204, body: null }));
+    await githubDispatch(TARGET, REQUEST);
+    const put = server.calls.find((call) => call.method === 'PUT');
+    const sent = put?.body as { content: string; sha: string };
+    expect(sent.sha).toBe('old');
+    expect(unbase64(sent.content)).toBe(workflowYaml());
+    // 先放好流程文件，再触发。
+    expect(server.calls.indexOf(put!)).toBeLessThan(server.calls.indexOf(dispatches()[0]!));
+  });
+
   it('waits for GitHub to notice a workflow that was only just added', async () => {
     let attempts = 0;
+    server.on('PUT', fileUrl, () => ({ status: 201, body: {} }));
     server.on('POST', url, () => (++attempts < 3 ? { status: 404, body: { message: 'Not Found' } } : { status: 204, body: null }));
     await githubDispatch(TARGET, REQUEST, 1);
     expect(attempts).toBe(3);
   });
 
+  it('does not wait when the workflow was there all along: the error is real', async () => {
+    installed();
+    server.on('POST', url, () => ({ status: 404, body: { message: 'Not Found' } }));
+    await expect(githubDispatch(TARGET, REQUEST, 1)).rejects.toMatchObject({ status: 404, detail: 'GitHub: Not Found' });
+    expect(dispatches()).toHaveLength(1);
+  });
+
+  it('says so when the workflow cannot be updated', async () => {
+    // 没有路由：读流程文件得到 404，写也得到 404（令牌没有 workflow 权限，或者仓库没了）。
+    const error = await githubDispatch(TARGET, REQUEST, 1).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 403 });
+    expect((error as ApiError).detail).toContain('alice/fwgen-builder could not be updated');
+    expect(dispatches()).toHaveLength(0);
+  });
+
   it('gives up with GitHub’s own message, and refuses what GitHub would not accept', async () => {
+    installed();
     server.on('POST', url, () => ({ status: 403, body: { message: 'Resource not accessible by personal access token' } }));
     await expect(githubDispatch(TARGET, REQUEST, 1)).rejects.toMatchObject({
       status: 403,
@@ -232,13 +281,24 @@ describe('githubBuildStatus', () => {
     server.on('GET', `${runUrl}/jobs?per_page=5`, () => ({ body: { jobs: [{ id: 900, steps }] } }));
   }
 
-  it('reports a run that has not shown up yet as queued, then as unknown', async () => {
+  it('waits for a run that was just started to show up, but not for one it never started', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     server.on('GET', runsUrl, () => ({ body: { workflow_runs: [] } }));
-    expect(await githubBuildStatus(TARGET, ID)).toMatchObject({ status: 202, imagebuilder_status: 'queued' });
-    vi.setSystemTime(Date.now() + 5 * 60_000);
+    // 没触发过的标识（写错的、早就清掉的）：直接说找不到。
     await expect(githubBuildStatus(TARGET, ID)).rejects.toMatchObject({ status: 404 });
     await expect(githubBuildStatus(TARGET, 'not-an-id')).rejects.toMatchObject({ status: 404 });
+    // 页面记得一分钟前触发过（刷新之后）：还在等。
+    expect(await githubBuildStatus(TARGET, ID, Date.now() - 60_000)).toMatchObject({ status: 202, imagebuilder_status: 'queued' });
+    await expect(githubBuildStatus(TARGET, ID, Date.now() - 6 * 60_000)).rejects.toMatchObject({ status: 404 });
+
+    // 本次会话里触发的：从触发算起等五分钟。
+    server.on('GET', `${REPO}/contents/${WORKFLOW_PATH}`, () => ({ body: { sha: 'abc', content: base64(workflowYaml()) } }));
+    server.on('POST', `${REPO}/actions/workflows/fwgen-build.yml/dispatches`, () => ({ status: 204, body: null }));
+    const started = (await githubDispatch(TARGET, REQUEST)).request_hash!;
+    vi.setSystemTime(Date.now() + 4 * 60_000);
+    expect(await githubBuildStatus(TARGET, started)).toMatchObject({ status: 202, imagebuilder_status: 'queued' });
+    vi.setSystemTime(Date.now() + 2 * 60_000);
+    await expect(githubBuildStatus(TARGET, started)).rejects.toMatchObject({ status: 404 });
   });
 
   it('follows the run through its steps', async () => {
@@ -259,6 +319,24 @@ describe('githubBuildStatus', () => {
     expect(await githubBuildStatus(TARGET, ID)).toMatchObject({ status: 202, imagebuilder_status: 'validate_manifest' });
     // 找到运行之后不再去翻列表。
     expect(server.callsTo(runsUrl)).toHaveLength(1);
+
+    // 两个步骤之间（上一步完了，下一步还没开始）进度不退回去。
+    jobs([
+      { name: 'Prepare ImageBuilder', status: 'completed', conclusion: 'success' },
+      { name: 'Check packages', status: 'completed', conclusion: 'success' },
+      { name: 'Build image', status: 'queued', conclusion: null },
+    ]);
+    expect(await githubBuildStatus(TARGET, ID)).toMatchObject({ imagebuilder_status: 'validate_manifest' });
+    // 收尾的步骤里也一样。
+    jobs([
+      { name: 'Build image', status: 'completed', conclusion: 'success' },
+      { name: 'Publish', status: 'completed', conclusion: 'success' },
+      { name: 'Complete job', status: 'in_progress', conclusion: null },
+    ]);
+    expect(await githubBuildStatus(TARGET, ID)).toMatchObject({ imagebuilder_status: 'building_image' });
+    // 一次没读到步骤，也不退。
+    server.on('GET', `${runUrl}/jobs?per_page=5`, () => ({ status: 502, body: 'Bad Gateway' }));
+    expect(await githubBuildStatus(TARGET, ID)).toMatchObject({ status: 202, imagebuilder_status: 'building_image' });
   });
 
   it('returns the published result when the run succeeds', async () => {
@@ -336,9 +414,19 @@ describe('githubBuildStatus', () => {
     expect(await githubBuildStatus(TARGET, ID)).toMatchObject({ status: 500, detail: 'The release of this build no longer exists' });
   });
 
-  it('passes on GitHub errors so that polling can retry', async () => {
+  it('tells a rate limit, which passes, from a token that is not accepted', async () => {
+    // 两种情况 GitHub 都回 403。
     server.on('GET', runsUrl, () => ({ status: 403, body: { message: 'API rate limit exceeded' } }));
-    await expect(githubBuildStatus(TARGET, ID)).rejects.toMatchObject({ status: 403, detail: 'GitHub: API rate limit exceeded' });
+    await expect(githubBuildStatus(TARGET, ID)).rejects.toMatchObject({ status: 429, detail: 'GitHub: API rate limit exceeded' });
+    server.on('GET', runsUrl, () => ({ status: 403, body: { message: 'Slow down' }, headers: { 'Retry-After': '30' } }));
+    await expect(githubBuildStatus(TARGET, ID)).rejects.toMatchObject({ status: 429, retryAfter: 30 });
+    server.on('GET', runsUrl, () => ({ status: 403, body: { message: 'Forbidden' }, headers: { 'X-RateLimit-Remaining': '0' } }));
+    await expect(githubBuildStatus(TARGET, ID)).rejects.toMatchObject({ status: 429 });
+
+    server.on('GET', runsUrl, () => ({ status: 403, body: { message: 'Resource not accessible by personal access token' } }));
+    await expect(githubBuildStatus(TARGET, ID)).rejects.toMatchObject({ status: 403 });
+    server.on('GET', runsUrl, () => ({ status: 401, body: { message: 'Bad credentials' } }));
+    await expect(githubBuildStatus(TARGET, ID)).rejects.toMatchObject({ status: 401, detail: 'GitHub: Bad credentials' });
   });
 });
 
