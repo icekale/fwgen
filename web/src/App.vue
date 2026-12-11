@@ -5,6 +5,7 @@ import BuildView from './components/BuildView.vue';
 import ConfigTools from './components/ConfigTools.vue';
 import DeviceSearch from './components/DeviceSearch.vue';
 import FilesUpload from './components/FilesUpload.vue';
+import GithubDialog from './components/GithubDialog.vue';
 import ImageOptions from './components/ImageOptions.vue';
 import ImportNotice from './components/ImportNotice.vue';
 import PackageSection from './components/PackageSection.vue';
@@ -20,7 +21,9 @@ import {
   asuLoading,
   consumeShareHash,
   form,
+  github,
   imported,
+  isGithub,
   isSelf,
   loadAsuOverview,
   loadDeviceInfo,
@@ -33,6 +36,7 @@ import {
 } from './state';
 
 const tokenOpen = ref(false);
+const githubOpen = ref(false);
 
 // 英文界面优先用站点配置的英文标题，没有配置时退回中文标题。
 const siteTitle = computed(() => {
@@ -107,7 +111,7 @@ watch(imported, (notice) => {
 
       <div class="topbar-tools">
         <div
-          v-if="overview?.asu && !showBuild"
+          v-if="(overview?.asu || overview?.github?.enabled) && !showBuild"
           class="segmented"
           role="radiogroup"
           :aria-label="t('backend.label')"
@@ -116,9 +120,13 @@ watch(imported, (notice) => {
             <input v-model="form.backend" type="radio" name="backend" value="self" />
             <span>{{ t('backend.self') }}</span>
           </label>
-          <label :class="{ on: form.backend === 'asu' }">
+          <label v-if="overview?.asu" :class="{ on: form.backend === 'asu' }">
             <input v-model="form.backend" type="radio" name="backend" value="asu" />
             <span>{{ t('backend.asu') }}</span>
+          </label>
+          <label v-if="overview?.github?.enabled" :class="{ on: form.backend === 'github' }">
+            <input v-model="form.backend" type="radio" name="backend" value="github" />
+            <span>{{ t('backend.github') }}</span>
           </label>
         </div>
 
@@ -148,7 +156,20 @@ watch(imported, (notice) => {
     <BuildView v-else-if="showBuild" />
 
     <template v-else>
-      <div v-if="!isSelf" class="alert info">
+      <div v-if="isGithub" class="alert info">
+        <p>{{ t('github.hint') }}</p>
+        <p v-if="github">
+          {{ t('github.connected', { repo: `${github.owner}/${github.repo}` }) }}
+          <button type="button" class="link" @click="githubOpen = true">{{ t('github.settings') }}</button>
+        </p>
+        <p v-else>
+          <button type="button" class="btn primary small" @click="githubOpen = true">
+            {{ t('github.connect') }}
+          </button>
+        </p>
+        <p v-if="github && !github.private" class="import-warning">{{ t('github.publicWarning') }}</p>
+      </div>
+      <div v-else-if="!isSelf" class="alert info">
         <p>{{ t('backend.asuHint') }}</p>
         <p v-if="asuLoading">{{ t('backend.asuLoading') }}</p>
         <p v-else-if="asuError" role="alert">
@@ -197,4 +218,5 @@ watch(imported, (notice) => {
   </footer>
 
   <TokenDialog :open="tokenOpen" @close="tokenOpen = false" />
+  <GithubDialog v-if="overview?.github?.enabled" :open="githubOpen" @close="githubOpen = false" />
 </template>

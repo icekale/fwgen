@@ -32,7 +32,8 @@
   "extra_sources": [ { "id": "istore", "type": "feed", "format": "apk" } ],
   "versions": ["25.12.2", "25.12.1", "25.12.0", "24.10.7"],
   "default_version": "25.12.2",
-  "asu": { "url": "https://sysupgrade.immortalwrt.org" }
+  "asu": { "url": "https://sysupgrade.immortalwrt.org" },
+  "github": { "enabled": true }
 }
 ```
 
@@ -40,6 +41,8 @@
 - `server.allow_files`：服务器是否启用了自定义文件包；即使为 `true`，也只有受信请求可以上传。
 - `server.token_required`：为 `true` 时，没有令牌不能提交构建。
 - `asu`：未配置官方 ASU 时为 `null`，前端应隐藏后端切换。
+- `github`：**[扩展]** 是否提供「用自己的 GitHub Actions 构建」，关闭时为 `null`。这种构建完全在浏览器和 GitHub 之间进行，
+  不经过本文档里的构建接口。
 - `upstream_url`：当前实际使用的下载服务器（配置了多个时由服务器选出）。
 - `versions`：正式版本从新到旧；开启快照后，后面依次跟各发布分支的快照（如 `25.12-SNAPSHOT`）和开发分支的 `SNAPSHOT`。
   这些名字原样用在下面各接口的 `{version}` 和请求体的 `version` 里。`default_version` 始终是正式版本。

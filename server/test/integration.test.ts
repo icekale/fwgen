@@ -1147,6 +1147,9 @@ describe('fwgen operations', { skip }, () => {
       const csp = String(page.headers['content-security-policy']);
       assert.match(csp, /script-src 'self' https:\/\/challenges\.cloudflare\.com/);
       assert.match(csp, /frame-src https:\/\/challenges\.cloudflare\.com/);
+      // ...and to reach GitHub's API, for builds on the visitor's own Actions.
+      assert.match(csp, /connect-src 'self'[^;]* https:\/\/api\.github\.com/);
+      assert.deepEqual((await app.server.inject({ method: 'GET', url: '/api/v1/overview' })).json().github, { enabled: true });
     } finally {
       await app.shutdown();
       rmSync(fx.dataDir, { recursive: true, force: true });

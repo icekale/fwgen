@@ -85,6 +85,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('recognises the address of a build on GitHub Actions', async () => {
+  const { parseLocationHash } = await import('../src/build');
+  expect(parseLocationHash('#/build/github/0123456789abcdef')).toEqual({ kind: 'github', hash: '0123456789abcdef' });
+  expect(parseLocationHash('#/build/gitlab/0123456789abcdef')).toBeNull();
+});
+
 describe('parseLocationHash', () => {
   it('parses build links and rejects everything else', () => {
     expect(build.parseLocationHash(`#/build/self/${HASH}`)).toEqual({ kind: 'self', hash: HASH });

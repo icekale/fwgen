@@ -11,6 +11,7 @@ import {
   type Backend,
 } from './api';
 import { captchaToken, type CaptchaConfig } from './captcha';
+import type { GithubConnection } from './github/client';
 import { CATALOG, PROXY_CATALOG, findThemes, themeName } from './catalog';
 import { buildNameTable, type NameTable } from './complete';
 import { buildDefaults, scriptLength, type DefaultsInput } from './defaults';
@@ -53,6 +54,7 @@ export type { FormState, SelectedDevice };
 
 const FORM_KEY = 'fwgen.form.v1';
 const TOKEN_KEY = 'fwgen.token';
+const GITHUB_KEY = 'fwgen.github';
 
 export function defaultForm(): FormState {
   // 界面语言是中文时默认为插件补中文语言包。
@@ -203,6 +205,42 @@ export function setToken(value: string): void {
   storageSet(TOKEN_KEY, token.value || null);
 }
 
+// ---------------------------------------------------------------- GitHub Actions
+
+/** 连接好的 GitHub 仓库和令牌。只存在本浏览器里，只发给 GitHub。 */
+export interface GithubSettings extends GithubConnection {
+  token: string;
+}
+
+function loadGithub(): GithubSettings | null {
+  try {
+    const saved: unknown = JSON.parse(storageGet(GITHUB_KEY) ?? 'null');
+    if (typeof saved !== 'object' || saved === null) return null;
+    const value = saved as Record<string, unknown>;
+    for (const key of ['token', 'login', 'owner', 'repo', 'branch']) {
+      if (typeof value[key] !== 'string' || !value[key]) return null;
+    }
+    return {
+      token: value.token as string,
+      login: value.login as string,
+      owner: value.owner as string,
+      repo: value.repo as string,
+      branch: value.branch as string,
+      private: value.private === true,
+      created: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export const github = ref<GithubSettings | null>(loadGithub());
+
+export function setGithub(value: GithubSettings | null): void {
+  github.value = value;
+  storageSet(GITHUB_KEY, value ? JSON.stringify(value) : null);
+}
+
 // ---------------------------------------------------------------- 服务器数据
 
 function errorText(error: unknown): string {
@@ -226,6 +264,7 @@ export async function loadOverview(): Promise<void> {
         : (data.versions[0] ?? '');
     }
     if (!data.asu && form.backend === 'asu') form.backend = 'self';
+    if (!data.github?.enabled && form.backend === 'github') form.backend = 'self';
   } catch (error) {
     overviewError.value = errorText(error);
   } finally {
@@ -262,10 +301,16 @@ watch(
 export const backend = computed<Backend>(() => {
   const url = overview.value?.asu?.url;
   if (form.backend === 'asu' && url) return { kind: 'asu', url };
+  if (form.backend === 'github' && overview.value?.github?.enabled) {
+    // 还没连接时令牌为空，这时提交会被拦下。
+    const g = github.value;
+    return { kind: 'github', token: g?.token ?? '', owner: g?.owner ?? '', repo: g?.repo ?? '', branch: g?.branch ?? '' };
+  }
   return { kind: 'self', token: token.value };
 });
 
 export const isSelf = computed(() => backend.value.kind === 'self');
+export const isGithub = computed(() => backend.value.kind === 'github');
 
 /** 机型列表（随版本变化）。 */
 export const devices = ref<DeviceEntry[]>([]);
@@ -447,9 +492,9 @@ export const showRootfs = computed(() => {
   );
 });
 
-/** 是否显示镜像选项（自建后端的扩展，仅 x86）。 */
+/** 是否显示镜像选项（官方 ASU 没有的扩展，仅 x86）。 */
 export const showImageOptions = computed(
-  () => isSelf.value && (form.device?.target.startsWith('x86/') ?? false),
+  () => (isSelf.value || isGithub.value) && (form.device?.target.startsWith('x86/') ?? false),
 );
 
 export interface Limits {
@@ -467,6 +512,10 @@ export const limits = computed<Limits>(() => {
       maxDefaultsLength: server?.max_defaults_length ?? 20480,
       maxRootfs: server?.max_custom_rootfs_size_mb ?? 1024,
     };
+  }
+  if (backend.value.kind === 'github') {
+    // 构建在用户自己的 Actions 里进行，不受本站的限制；这里只挡住明显不合理的值。
+    return { allowDefaults: true, maxDefaultsLength: 20480, maxRootfs: 4096 };
   }
   const server = overview.value?.server;
   return {
@@ -680,6 +729,8 @@ export const blockers = computed<FieldError[]>(() => {
     else if (form.version && !asuVersions.value.has(form.version)) {
       list.push({ key: 'err.asuVersion', params: { version: form.version } });
     }
+  } else if (backend.value.kind === 'github') {
+    if (!backend.value.token) list.push({ key: 'err.githubSetup' });
   } else if (overview.value?.server.token_required && !overview.value.server.trusted) {
     list.push({ key: 'err.tokenRequired' });
   }

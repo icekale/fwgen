@@ -465,6 +465,58 @@ describe('additions', () => {
     expect(html).not.toContain('人机验证');
   });
 
+  it('offers GitHub Actions as a backend only where the site enables it', async () => {
+    await withX86();
+    expect(await render()).not.toContain('GitHub Actions');
+
+    state.overview.value = { ...overviewFixture(), github: { enabled: true } };
+    let html = await render();
+    expect(html).toContain('<input type="radio" name="backend" value="github">');
+    expect(html).not.toContain('用的是你账号的 Actions 额度');
+
+    // 选了但还没连接：说明、连接按钮，提交被拦下。
+    state.form.backend = 'github';
+    html = await render();
+    expect(html).toContain('用的是你账号的 Actions 额度');
+    expect(html).toContain('连接 GitHub');
+    expect(html).toContain('请先连接 GitHub');
+    // 镜像选项这个后端也支持，文件包不支持。
+    expect(html).toContain('Legacy BIOS');
+    expect(html).not.toContain('<h2>自定义文件包</h2>');
+
+    state.setGithub({ token: 't', login: 'alice', owner: 'alice', repo: 'fw', branch: 'main', private: false, created: false });
+    html = await render();
+    expect(html).toContain('已连接仓库 alice/fw。');
+    expect(html).toContain('这个仓库是公开的');
+    expect(html).not.toContain('请先连接 GitHub');
+    expect(html).not.toContain('请先修正以下问题');
+  });
+
+  it('points to the run on GitHub while building there and when it fails', async () => {
+    await withX86();
+    state.setGithub({ token: 't', login: 'alice', owner: 'alice', repo: 'fw', branch: 'main', private: true, created: false });
+    build.build.hash = HASH;
+    build.build.kind = 'github';
+    build.build.phase = 'running';
+    build.build.response = { status: 202, detail: 'in_progress', imagebuilder_status: 'building_image', log_url: 'https://github.com/alice/fw/actions/runs/7' };
+    let html = await render();
+    expect(html).toContain('这里不显示实时日志');
+    expect(html).toContain('href="https://github.com/alice/fw/actions/runs/7"');
+    expect(html).not.toContain('等待日志输出');
+
+    build.build.phase = 'failed';
+    build.build.response = { status: 500, detail: 'The image build failed', log_url: 'https://github.com/alice/fw/actions/runs/7' };
+    html = await render();
+    expect(html).toContain('The image build failed');
+    expect(html).toContain('在 GitHub 上查看这次运行');
+
+    build.build.phase = 'done';
+    build.build.response = { ...doneResponse, bin_dir: 'fwgen-0123456789abcdef', log_url: 'https://github.com/alice/fw/actions/runs/7' };
+    html = await render();
+    expect(html).toContain('href="https://github.com/alice/fw/releases/download/fwgen-0123456789abcdef/fw-squashfs-combined-efi.img.gz"');
+    expect(html).toContain('下载前要先在这个浏览器里登录 GitHub');
+  });
+
   it('explains a rejected verification next to the build button', async () => {
     await withX86();
     build.build.submitError = { status: 403, detail: 'Verification required', captcha: true };

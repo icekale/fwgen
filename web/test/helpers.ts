@@ -58,6 +58,8 @@ export function installFetch(): FakeServer {
       });
     }
     const result = await handler(call);
+    // 204 不能带响应体。
+    if (result.status === 204) return new Response(null, { status: 204 });
     const payload = typeof result.body === 'string' ? result.body : JSON.stringify(result.body);
     return new Response(payload, { status: result.status ?? 200 });
   });

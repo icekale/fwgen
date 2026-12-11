@@ -51,6 +51,8 @@ export interface Config {
   feeds: string[];
   /** Official ASU server offered to the frontend as an alternative backend; empty disables. */
   asuUrl: string;
+  /** Offer builds on the visitor's own GitHub Actions. Done entirely in the browser. */
+  githubActions: boolean;
 
   tokens: string[];
   /** JSON file with further tokens; read again whenever it changes. Empty for none. */
@@ -223,6 +225,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     minVersion,
     feeds,
     asuUrl: env.FWGEN_ASU_URL === '' ? '' : url(env, 'FWGEN_ASU_URL', 'https://sysupgrade.immortalwrt.org'),
+    githubActions: bool(env, 'FWGEN_GITHUB_ACTIONS', true),
 
     tokens,
     tokensFile: tokensFile === '' ? '' : path.resolve(tokensFile),

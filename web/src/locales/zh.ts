@@ -18,6 +18,44 @@ export default {
   'backend.asuLoading': '正在连接官方 ASU…',
   'backend.asuFailed': '无法连接官方 ASU：{detail}',
 
+  'backend.github': 'GitHub Actions',
+
+  'github.hint':
+    '在你自己的 GitHub 仓库里用 Actions 构建，用的是你账号的 Actions 额度，不占本站的构建队列。只支持官方源里的软件包，自定义文件包不可用。',
+  'github.connect': '连接 GitHub',
+  'github.settings': '设置',
+  'github.connected': '已连接仓库 {repo}。',
+  'github.publicWarning':
+    '这个仓库是公开的：生成的固件所有人都能下载，里面有你填的宽带和 WiFi 密码。建议改用私有仓库。',
+  'github.title': '用 GitHub Actions 构建',
+  'github.desc':
+    '令牌只保存在本浏览器，由浏览器直接发给 GitHub，不经过本站服务器。连接时会在你的账号下准备一个仓库（没有就新建一个私有仓库），并放入构建流程文件。',
+  'github.token': 'GitHub 访问令牌',
+  'github.tokenHint':
+    '经典令牌需要 repo 和 workflow 两项权限。细粒度令牌请先自己建好仓库，再授予该仓库 Actions、Contents、Workflows 的读写权限。',
+  'github.tokenLink': '去 GitHub 创建令牌',
+  'github.repo': '仓库',
+  'github.repoHint': '留空使用 {name}。也可以写成「所有者/仓库名」。',
+  'github.connecting': '正在连接…',
+  'github.disconnect': '断开',
+  'github.statusNone': '还没有连接',
+  'github.statusOk': '已连接：{repo}（{visibility}）',
+  'github.private': '私有',
+  'github.public': '公开',
+  'github.created': '已新建这个仓库。',
+  'github.problem.token': '令牌无效或已过期。',
+  'github.problem.repoName': '仓库名不合法。',
+  'github.problem.repoMissing': '找不到这个仓库，或者令牌看不到它。',
+  'github.problem.createDenied':
+    '这个令牌不能新建仓库。请先在 GitHub 上建好仓库，或换用带 repo 权限的经典令牌。',
+  'github.problem.workflowDenied':
+    '这个令牌不能写入构建流程文件：经典令牌需要 workflow 权限，细粒度令牌需要 Workflows 的读写权限。',
+  'github.problem.archived': '这个仓库已归档或被停用。',
+  'github.problem.network': '连不上 GitHub：{detail}',
+  'github.noLiveLog': '构建在 GitHub Actions 上进行，这里不显示实时日志。',
+  'github.viewRun': '在 GitHub 上查看这次运行',
+  'github.downloadHint': '文件放在你仓库的 Release 里。仓库是私有的话，下载前要先在这个浏览器里登录 GitHub。',
+
   'lang.label': '界面语言',
 
   'nav.label': '定制步骤',
@@ -160,6 +198,7 @@ export default {
   'err.deviceLoading': '机型信息还没有加载完',
   'err.uploading': '文件包正在上传',
   'err.captcha': '请先完成人机验证',
+  'err.githubSetup': '请先连接 GitHub',
   'err.packages': '自定义软件包里有不合法的包名',
   'err.fix': '请先修正以下问题：',
   'err.fixCount': '{count} 项',

@@ -3,11 +3,12 @@
 选机型、勾软件包、填系统选项，在线生成 ImmortalWrt 固件。固件由 ImmortalWrt 官方发布的
 ImageBuilder 在服务器上生成，机型和软件包列表直接读官方元数据，所以官方支持的机型都能选。
 
-页面里可以在两个构建后端之间切换：
+页面里可以在三个构建后端之间切换：
 
 - **自建后端**（本项目的 `server/`）：支持全部选项，包括镜像格式选择、第三方软件和自定义文件包。
 - **官方 ASU**（`sysupgrade.immortalwrt.org`）：请求由浏览器直接发给官方服务器，不经过本站。
   只支持官方软件包、首次启动脚本和根分区大小。
+- **GitHub Actions**：在访客自己的 GitHub 仓库里构建，用的是访客自己的 Actions 额度，见「用 GitHub Actions 构建」。
 
 ## 目录
 
@@ -109,6 +110,27 @@ FWGEN_UPSTREAM_URL=https://downloads.immortalwrt.org,https://mirror.nju.edu.cn/i
 下载 ImageBuilder 前先验签名，再按清单核对 ImageBuilder 和机型数据的校验和；软件包则由 ImageBuilder
 自带的密钥校验。所以镜像站即使被篡改，改过的内容也进不了固件。将来新的版本系列换了密钥而本项目还没更新时，
 把新公钥填进 `FWGEN_UPSTREAM_KEYS` 即可。
+
+## 用 GitHub Actions 构建
+
+访客可以不用本站的构建队列，改在自己的 GitHub 账号里构建：在页面上选「GitHub Actions」，填一个 GitHub 访问令牌，
+之后每次构建都是他自己仓库里的一次 Actions 运行，消耗的是他自己的额度。
+
+- **令牌不经过本站。** 它只保存在访客的浏览器里，由浏览器直接发给 `api.github.com`。
+- **连接时做的事**：核对令牌；在访客账号下找名为 `fwgen-builder` 的仓库（名字可改），没有就新建一个**私有**仓库；
+  把构建流程文件 `.github/workflows/fwgen-build.yml` 放进去。流程文件随本站更新，下次连接时自动替换。
+- **令牌需要的权限**：经典令牌要 `repo` 和 `workflow`。细粒度令牌不能自动建仓库，要先手工建好，
+  再授予该仓库 Actions、Contents、Workflows 的读写权限。
+- **构建过程**和自建后端一样：从 `downloads.immortalwrt.org` 下载 ImageBuilder，校验 ImmortalWrt 的签名和校验和，
+  再生成固件。结果发布成仓库里的一个 Release（标签 `fwgen-<标识>`），只保留最近 10 次。
+- **支持的选项**：官方源里的软件包、首次启动脚本、根分区大小、x86 的镜像选项。第三方软件源和自定义文件包不支持。
+- **私有仓库**：下载固件前要在浏览器里登录 GitHub。私有仓库的 Actions 用的是账号的免费额度（免费账号每月 2000 分钟，
+  一次构建约 3 到 5 分钟）；公开仓库不限额度，但固件所有人都能下载，其中包括写进去的宽带和 WiFi 密码，页面上会提醒。
+- 构建请求（含首次启动脚本）是作为运行的输入交给 GitHub 的，流程从不把它打印到日志里。
+- 页面上看不到实时日志，但有到 GitHub 运行页面的链接；失败原因会显示在页面上。
+
+不想提供这个功能时设 `FWGEN_GITHUB_ACTIONS=false`。构建脚本在 `web/src/github/build.sh`，可以在本机直接运行，
+用法见文件开头和「测试」一节。
 
 ## 快照版本
 
@@ -244,5 +266,14 @@ cd web && npm run build && npm test
 
 `npm run test:e2e`（在 `server/` 里）用真的 ImageBuilder 构建一个 x86-64 固件，要联网，耗时几分钟；
 可以用 `FWGEN_E2E_UPSTREAM` 指定下载服务器。
+
+GitHub Actions 里跑的构建脚本可以在本机试（要联网，需要 jq 和 ImageBuilder 的那些依赖）：
+
+```sh
+export FWGEN_WORK=/tmp/fwgen-gh FWGEN_REQUEST_FILE=request.json FWGEN_REQUEST_ID=0123456789abcdef FWGEN_DRY_RUN=1
+for step in prepare manifest image publish; do bash web/src/github/build.sh $step; done
+```
+
+`request.json` 是一份构建请求，格式同 `POST /api/v1/build` 的请求体。`FWGEN_DRY_RUN` 让最后一步不去发布 Release。
 
 `.github/workflows/ci.yml` 在每次推送时跑类型检查、两边的测试和 Docker 镜像构建。

@@ -1,6 +1,6 @@
 // 与 docs/api.md 对应的类型。
 
-export type BackendKind = 'self' | 'asu';
+export type BackendKind = 'self' | 'asu' | 'github';
 
 export interface Overview {
   site?: { title?: string; /** 英文界面用的站点标题，可能缺省。 */ title_en?: string; notice?: string };
@@ -23,6 +23,8 @@ export interface Overview {
   versions: string[];
   default_version: string;
   asu: { url: string } | null;
+  /** [扩展] 是否提供「用自己的 GitHub Actions 构建」。 */
+  github?: { enabled: boolean } | null;
 }
 
 /** 官方 ASU 的 overview（只列出用到的字段）。 */
@@ -148,6 +150,8 @@ export interface BuildResponse {
   stdout?: string;
   stderr?: string;
   retry_after?: number;
+  /** GitHub Actions 后端：这次运行在 GitHub 上的页面。 */
+  log_url?: string;
 }
 
 export interface LogChunk {

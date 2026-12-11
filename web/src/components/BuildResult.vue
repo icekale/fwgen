@@ -6,7 +6,7 @@ import { copyText } from '../clipboard';
 import { formatSize, imageHints, sortImages } from '../images';
 import { locale, t } from '../i18n';
 import { formatTitle } from '../search';
-import { overview, token } from '../state';
+import { github, overview, token } from '../state';
 import { formatServerTime } from '../time';
 
 const response = computed(() => build.response);
@@ -15,6 +15,8 @@ const response = computed(() => build.response);
 const backend = computed<Backend>(() => {
   const url = overview.value?.asu?.url;
   if (build.kind === 'asu' && url) return { kind: 'asu', url };
+  const g = github.value;
+  if (build.kind === 'github' && g) return { kind: 'github', token: '', owner: g.owner, repo: g.repo, branch: g.branch };
   return { kind: 'self', token: token.value };
 });
 
@@ -99,6 +101,12 @@ const accessUrl = computed(() => (build.summary?.lanIp ? `http://${build.summary
 
   <section class="card">
     <h2>{{ t('result.images') }}</h2>
+    <p v-if="build.kind === 'github'" class="hint">
+      {{ t('github.downloadHint') }}
+      <a v-if="response?.log_url" :href="response.log_url" target="_blank" rel="noopener noreferrer">
+        {{ t('github.viewRun') }}
+      </a>
+    </p>
     <p v-if="images.length === 0" class="muted">{{ t('result.noImages') }}</p>
     <ul v-else class="images">
       <li v-for="image in images" :key="image.name" class="image">

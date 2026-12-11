@@ -180,6 +180,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
           versions,
           default_version: defaultVersion,
           asu: cfg.asuUrl ? { url: cfg.asuUrl } : null,
+          github: cfg.githubActions ? { enabled: true } : null,
         };
       });
 
@@ -371,7 +372,9 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
   });
 
   if (cfg.webDir) {
-    const connect = cfg.asuUrl ? ` ${new URL(cfg.asuUrl).origin}` : '';
+    // The page talks to the official build server and to GitHub's API directly.
+    const connect =
+      (cfg.asuUrl ? ` ${new URL(cfg.asuUrl).origin}` : '') + (cfg.githubActions ? ' https://api.github.com' : '');
     // The verification widget is a script and a frame served by Cloudflare.
     const captcha = cfg.turnstile ? [`script-src 'self' ${TURNSTILE_ORIGIN}`, `frame-src ${TURNSTILE_ORIGIN}`] : [];
     const csp = [

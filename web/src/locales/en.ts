@@ -20,6 +20,45 @@ const en: Record<keyof typeof zh, string> = {
   'backend.asuLoading': 'Connecting to the official ASU…',
   'backend.asuFailed': 'Cannot reach the official ASU: {detail}',
 
+  'backend.github': 'GitHub Actions',
+
+  'github.hint':
+    'Builds with Actions in your own GitHub repository, on your own Actions allowance, without using this site’s build queue. Official packages only; file packages are not available.',
+  'github.connect': 'Connect GitHub',
+  'github.settings': 'Settings',
+  'github.connected': 'Connected to {repo}.',
+  'github.publicWarning':
+    'This repository is public: anyone can download the firmware built there, including the PPPoE and WiFi passwords you entered. A private repository is recommended.',
+  'github.title': 'Build with GitHub Actions',
+  'github.desc':
+    'The token is stored in this browser only and sent by the browser straight to GitHub, never to this site’s server. Connecting prepares a repository in your account (a new private one if it does not exist) and adds the build workflow to it.',
+  'github.token': 'GitHub access token',
+  'github.tokenHint':
+    'A classic token needs the repo and workflow scopes. For a fine-grained token, create the repository first, then grant read and write access to Actions, Contents and Workflows on it.',
+  'github.tokenLink': 'Create a token on GitHub',
+  'github.repo': 'Repository',
+  'github.repoHint': 'Leave empty to use {name}. "owner/name" works too.',
+  'github.connecting': 'Connecting…',
+  'github.disconnect': 'Disconnect',
+  'github.statusNone': 'Not connected',
+  'github.statusOk': 'Connected: {repo} ({visibility})',
+  'github.private': 'private',
+  'github.public': 'public',
+  'github.created': 'The repository was created.',
+  'github.problem.token': 'The token is invalid or has expired.',
+  'github.problem.repoName': 'That is not a valid repository name.',
+  'github.problem.repoMissing': 'The repository does not exist, or the token cannot see it.',
+  'github.problem.createDenied':
+    'This token cannot create repositories. Create the repository on GitHub first, or use a classic token with the repo scope.',
+  'github.problem.workflowDenied':
+    'This token cannot write the build workflow: a classic token needs the workflow scope, a fine-grained one needs read and write access to Workflows.',
+  'github.problem.archived': 'The repository is archived or disabled.',
+  'github.problem.network': 'Cannot reach GitHub: {detail}',
+  'github.noLiveLog': 'The build runs on GitHub Actions; there is no live log here.',
+  'github.viewRun': 'View this run on GitHub',
+  'github.downloadHint':
+    'The files are in a release of your repository. If it is private, sign in to GitHub in this browser before downloading.',
+
   'lang.label': 'Language',
 
   'nav.label': 'Steps',
@@ -167,6 +206,7 @@ const en: Record<keyof typeof zh, string> = {
   'err.noDevice': 'Select a device first',
   'err.deviceLoading': 'Device information is still loading',
   'err.uploading': 'The files archive is still uploading',
+  'err.githubSetup': 'Connect GitHub first',
   'err.captcha': 'Complete the verification first',
   'err.packages': 'Custom packages contain invalid names',
   'err.fix': 'Fix these problems first:',

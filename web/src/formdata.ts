@@ -142,7 +142,7 @@ export function cleanFormFields(source: unknown): Partial<FormState> {
       const device = cleanDevice(value);
       if (device !== undefined) output[key] = device;
     } else if (key === 'backend') {
-      if (value === 'self' || value === 'asu') output[key] = value;
+      if (value === 'self' || value === 'asu' || value === 'github') output[key] = value;
     } else if (key === 'version') {
       if (typeof value === 'string' && (value === '' || VERSION_RE.test(value))) output[key] = value;
     } else if (key === 'rootfsSize') {

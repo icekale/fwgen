@@ -27,6 +27,9 @@ const fallbackLog = computed(() =>
         </button>
       </div>
       <p v-if="failure?.detail" class="alert danger" role="alert">{{ failure.detail }}</p>
+      <p v-if="failure?.log_url">
+        <a :href="failure.log_url" target="_blank" rel="noopener noreferrer">{{ t('github.viewRun') }}</a>
+      </p>
     </section>
 
     <section v-if="failure?.stderr || failure?.stdout || fallbackLog" class="card">

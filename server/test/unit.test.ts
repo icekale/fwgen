@@ -206,6 +206,8 @@ test('loadConfig validates its input', () => {
   assert.equal(ok.port, 8787);
   assert.equal(ok.asuUrl, 'https://sysupgrade.immortalwrt.org');
   assert.equal(loadConfig({ FWGEN_DATA_DIR: '/srv/fwgen/data', FWGEN_ASU_URL: '' }).asuUrl, '');
+  assert.equal(ok.githubActions, true);
+  assert.equal(loadConfig({ FWGEN_DATA_DIR: '/srv/fwgen/data', FWGEN_GITHUB_ACTIONS: 'false' }).githubActions, false);
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/srv/my data' }), /characters make cannot handle/);
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKENS: 'short' }), /at least 16/);
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKEN_REQUIRED: 'true' }), /FWGEN_TOKENS is empty/);

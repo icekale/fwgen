@@ -4,7 +4,7 @@ import { ApiError, getBuild, getLog, postBuild, type Backend } from './api';
 import { captchaToken, resetCaptcha } from './captcha';
 import { t } from './i18n';
 import { notifyFinished } from './notify';
-import { backend as currentBackend, captchaConfig, form, loadOverview, overview, token } from './state';
+import { backend as currentBackend, captchaConfig, form, github, loadOverview, overview, token } from './state';
 import type { BackendKind, BuildRequest, BuildResponse } from './types';
 
 export type BuildPhase =
@@ -62,7 +62,7 @@ export const build = reactive<BuildState>({
   summary: null,
 });
 
-const POLL_MS: Record<BackendKind, number> = { self: 2000, asu: 5000 };
+const POLL_MS: Record<BackendKind, number> = { self: 2000, asu: 5000, github: 6000 };
 const MAX_RETRY_MS = 30_000;
 const SUMMARY_KEY = 'fwgen.builds';
 const SUMMARY_LIMIT = 20;
@@ -111,13 +111,17 @@ function summaryKey(kind: BackendKind, hash: string): string {
 
 function backendFor(kind: BackendKind): Backend | null {
   if (kind === 'self') return { kind: 'self', token: token.value };
+  if (kind === 'github') {
+    const g = github.value;
+    return g ? { kind: 'github', token: g.token, owner: g.owner, repo: g.repo, branch: g.branch } : null;
+  }
   const url = overview.value?.asu?.url;
   return url ? { kind: 'asu', url } : null;
 }
 
 // ---------------------------------------------------------------- 地址栏
 
-const HASH_RE = /^#\/build\/(self|asu)\/([A-Za-z0-9_-]{6,128})$/;
+const HASH_RE = /^#\/build\/(self|asu|github)\/([A-Za-z0-9_-]{6,128})$/;
 
 export function parseLocationHash(hash: string): { kind: BackendKind; hash: string } | null {
   const m = HASH_RE.exec(hash);

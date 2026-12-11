@@ -119,6 +119,17 @@ watch(
         build.log || t('progress.logEmpty')
       }}</pre>
     </template>
+    <p v-else-if="build.kind === 'github'" class="muted">
+      {{ t('github.noLiveLog') }}
+      <a
+        v-if="build.response?.log_url"
+        :href="build.response.log_url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        {{ t('github.viewRun') }}
+      </a>
+    </p>
     <p v-else class="muted">{{ t('progress.noLiveLog') }}</p>
   </section>
 </template>
