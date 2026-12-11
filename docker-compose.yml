@@ -1,5 +1,8 @@
 services:
   fwgen:
+    # Published by CI from the main branch. "docker compose pull" fetches it;
+    # "docker compose up -d --build" builds from this checkout instead.
+    image: ghcr.io/icekale/fwgen:latest
     build: .
     restart: unless-stopped
     init: true
