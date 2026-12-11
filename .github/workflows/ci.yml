@@ -50,11 +50,22 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - run: >-
-          docker build -t fwgen:ci
-          --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
-          --label "org.opencontainers.image.revision=${{ github.sha }}"
-          .
+      # Built with a layer cache: a layer that did not change keeps its identity from one
+      # build to the next, so a server that updates downloads only what changed, not the
+      # whole image (most of it is the system packages ImageBuilder needs).
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: fwgen:ci
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # A plain image without an attestation manifest, the shape "docker build" gave before.
+          provenance: false
       # The image must start the way the documentation deploys it: with docker compose and
       # the build sandbox on. The server refuses to start when the sandbox does not work,
       # so reaching "healthy" shows that the security options in docker-compose.yml suffice.
