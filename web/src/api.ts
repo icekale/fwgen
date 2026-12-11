@@ -1,11 +1,14 @@
 // HTTP 访问层。自建后端与官方 ASU 共用一套提交/轮询函数。
 import type {
+  AdminToken,
+  AdminTokens,
   AsuOverview,
   BuildRequest,
   BuildResponse,
   FilesUploadResponse,
   LogChunk,
   MetaOverview,
+  NewTokenSpec,
   Overview,
   PackagesResponse,
   TargetProfiles,
@@ -178,4 +181,40 @@ export async function uploadFiles(file: File, token: string): Promise<FilesUploa
 export function imageUrl(backend: Backend, binDir: string, name: string): string {
   if (backend.kind === 'github') return githubImageUrl(backend, binDir, name);
   return `${backendBase(backend)}/store/${seg(binDir)}/${encodeURIComponent(name)}`;
+}
+
+// ---------------------------------------------------------------- 管理页面
+
+async function adminCall(password: string, method: string, path: string, body?: unknown): Promise<Record<string, unknown>> {
+  const res = await raw(`/api/v1/admin${path}`, {
+    method,
+    cache: 'no-store',
+    headers: { ...authHeaders(password), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if ((res.status !== 200 && res.status !== 201) || !isRecord(res.json)) throw toApiError(res);
+  return res.json;
+}
+
+export async function adminListTokens(password: string): Promise<AdminTokens> {
+  const json = await adminCall(password, 'GET', '/tokens');
+  if (!Array.isArray(json.tokens) || !Array.isArray(json.configured)) throw new ApiError(502, 'Unexpected response');
+  return json as unknown as AdminTokens;
+}
+
+/** 创建一个令牌。返回的 token 是它唯一一次以明文出现。 */
+export async function adminCreateToken(password: string, spec: NewTokenSpec): Promise<{ token: string; entry: AdminToken }> {
+  const json = await adminCall(password, 'POST', '/tokens', spec);
+  if (typeof json.token !== 'string' || !isRecord(json.entry)) throw new ApiError(502, 'Unexpected response');
+  return { token: json.token, entry: json.entry as unknown as AdminToken };
+}
+
+export async function adminSetTokenDisabled(password: string, id: string, disabled: boolean): Promise<AdminToken> {
+  const json = await adminCall(password, 'PATCH', `/tokens/${encodeURIComponent(id)}`, { disabled });
+  if (!isRecord(json.entry)) throw new ApiError(502, 'Unexpected response');
+  return json.entry as unknown as AdminToken;
+}
+
+export async function adminDeleteToken(password: string, id: string): Promise<void> {
+  await adminCall(password, 'DELETE', `/tokens/${encodeURIComponent(id)}`);
 }

@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.ts';
 import { HttpError } from '../src/errors.ts';
 import { applyImageOptions, packageError, parseManifest, resolvePackages } from '../src/imagebuild.ts';
-import { BuildQuota, clientId } from '../src/ratelimit.ts';
+import { BuildQuota, FailureLimiter, clientId } from '../src/ratelimit.ts';
 import { parseBuildRequest, requestHash } from '../src/request.ts';
 import {
   expandUrl,
@@ -17,7 +21,7 @@ import {
 } from '../src/sources.ts';
 import { chownFilter } from '../src/sandbox.ts';
 import { Stats } from '../src/stats.ts';
-import { parseTokens } from '../src/tokens.ts';
+import { ManagedTokens, TokenStore, parseTokenSpec, parseTokens } from '../src/tokens.ts';
 import { SignatureVerifier, compareVersions, isVersion, releasePath, seriesOf } from '../src/upstream.ts';
 
 const limits = { maxPackages: 10, maxDefaultsLength: 100, maxRootfsSizeMb: 1024 };
@@ -211,6 +215,20 @@ test('loadConfig validates its input', () => {
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/srv/my data' }), /characters make cannot handle/);
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKENS: 'short' }), /at least 16/);
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKEN_REQUIRED: 'true' }), /FWGEN_TOKENS is empty/);
+  // The administration page: off unless a password is set; with it, tokens can be created later.
+  assert.equal(ok.adminDigest, null);
+  const digest = createHash('sha256').update('correct horse battery').digest();
+  assert.deepEqual(loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_ADMIN_PASSWORD: 'correct horse battery' }).adminDigest, digest);
+  assert.deepEqual(loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_ADMIN_PASSWORD: `sha256:${digest.toString('hex')}` }).adminDigest, digest);
+  assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_ADMIN_PASSWORD: 'short' }), /at least 12/);
+  assert.throws(
+    () => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKENS: 'same-secret-0123456789', FWGEN_ADMIN_PASSWORD: 'same-secret-0123456789' }),
+    /must not be one of FWGEN_TOKENS/,
+  );
+  assert.equal(
+    loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TOKEN_REQUIRED: 'true', FWGEN_ADMIN_PASSWORD: 'correct horse battery' }).tokenRequired,
+    true,
+  );
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_PORT: 'abc' }), /FWGEN_PORT/);
   assert.throws(() => loadConfig({ FWGEN_DATA_DIR: '/d', FWGEN_TRUST_PROXY: '2' }), /FWGEN_TRUST_PROXY/);
   assert.deepEqual(ok.upstreamUrls, ['https://downloads.immortalwrt.org']);
@@ -410,6 +428,113 @@ test('parseTokens validates a tokens file', () => {
   bad({ name: 'x', token: 'alice-token-0123456789', files: 'yes' }, /files/);
   assert.throws(() => parseTokens({ tokens: [{ name: 'x', sha256: 'a'.repeat(64) }, { name: 'x', sha256: 'b'.repeat(64) }] }), /used twice/);
   assert.throws(() => parseTokens([]), /tokens/);
+});
+
+test('parseTokenSpec validates what the administrator asks for', () => {
+  const now = Date.parse('2026-12-11T00:00:00Z');
+  assert.deepEqual(parseTokenSpec({ name: ' alice ' }, now), { name: 'alice', files: false });
+  assert.deepEqual(parseTokenSpec({ name: 'bob', builds_per_hour: 5, files: true, expires: '2027-01-01' }, now), {
+    name: 'bob',
+    buildsPerHour: 5,
+    files: true,
+    expires: Date.parse('2027-01-01'),
+  });
+  // null means "no limit" and "never", the same as leaving the field out.
+  assert.deepEqual(parseTokenSpec({ name: 'c', builds_per_hour: null, expires: null }, now), { name: 'c', files: false });
+  const bad = (body: unknown, pattern: RegExp) =>
+    assert.throws(() => parseTokenSpec(body, now), (err: unknown) => err instanceof HttpError && err.status === 400 && pattern.test(err.message));
+  bad(null, /JSON object/);
+  bad({}, /name/);
+  bad({ name: '../x' }, /name/);
+  bad({ name: 'x'.repeat(65) }, /name/);
+  bad({ name: 'a', builds_per_hour: 0 }, /builds_per_hour/);
+  bad({ name: 'a', builds_per_hour: 1.5 }, /builds_per_hour/);
+  bad({ name: 'a', files: 'yes' }, /files/);
+  bad({ name: 'a', expires: 'soon' }, /expires/);
+  bad({ name: 'a', expires: '2026-12-10' }, /in the future/);
+});
+
+test('ManagedTokens keeps only hashes, and survives a restart', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'fwgen-tokens-'));
+  const file = path.join(dir, 'tokens.json');
+  const log = { info() {}, error() {} };
+  try {
+    const managed = new ManagedTokens(file);
+    const store = new TokenStore(['env-token-0123456789'], '', log, managed);
+    assert.deepEqual(managed.list(), []);
+    const now = Date.parse('2026-12-11T10:00:30Z');
+    const { token, entry } = managed.create({ name: 'alice', buildsPerHour: 3, files: true, expires: Date.now() + 3_600_000 }, new Set(['env-1']), now);
+    assert.match(token, /^[0-9a-f]{48}$/);
+    assert.match(entry.id, /^[0-9a-f]{16}$/);
+    assert.equal(entry.created, '2026-12-11T10:00:30.000Z');
+    assert.deepEqual(store.lookup(token), { name: 'alice', buildsPerHour: 3, files: true });
+    assert.equal(store.lookup('f'.repeat(48)), undefined);
+
+    // On disk: the hash, never the token; readable by the server only.
+    const text = readFileSync(file, 'utf8');
+    assert.ok(!text.includes(token));
+    assert.ok(text.includes(createHash('sha256').update(token).digest('hex')));
+    if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
+
+    // Names are unique, also against the tokens from the configuration.
+    const taken = (name: string) =>
+      assert.throws(() => managed.create({ name, files: false }, new Set(['env-1'])), (err: unknown) => err instanceof HttpError && err.status === 409);
+    taken('alice');
+    taken('env-1');
+
+    // Using a token is noted, to the minute.
+    assert.equal(managed.list()[0]?.last_used?.slice(0, 16), new Date().toISOString().slice(0, 16));
+    managed.flush();
+
+    assert.equal(managed.setDisabled(entry.id, true)?.disabled, true);
+    assert.equal(store.lookup(token), undefined);
+    assert.equal(managed.setDisabled('0'.repeat(16), true), undefined);
+
+    // A new process reads the same tokens back.
+    const again = new ManagedTokens(file);
+    assert.equal(again.list()[0]?.disabled, true);
+    assert.ok(again.list()[0]?.last_used);
+    again.setDisabled(entry.id, false);
+    assert.equal(new TokenStore([], '', log, again).lookup(token)?.name, 'alice');
+    assert.equal(new TokenStore([], '', log, again).empty, false);
+
+    assert.equal(again.remove(entry.id)?.name, 'alice');
+    assert.equal(again.remove(entry.id), undefined);
+    assert.equal(new TokenStore([], '', log, new ManagedTokens(file)).empty, true);
+
+    // An expired token no longer signs in, but is still listed.
+    const brief = again.create({ name: 'brief', files: false, expires: Date.now() - 1 }, new Set());
+    assert.equal(new TokenStore([], '', log, again).lookup(brief.token), undefined);
+    assert.equal(again.list().length, 1);
+
+    // A file that cannot be understood stops the server rather than dropping every token.
+    writeFileSync(file, '{ not json');
+    assert.throws(() => new ManagedTokens(file), /cannot be read/);
+    writeFileSync(file, JSON.stringify({ tokens: [{ id: 'x', name: 'a' }] }));
+    assert.throws(() => new ManagedTokens(file), /tokens\[0\] is not a valid entry/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TokenStore lists the tokens that come from the configuration', () => {
+  const store = new TokenStore(['env-token-0123456789'], '', { info() {}, error() {} });
+  assert.deepEqual(store.configured(), [{ name: 'env-1', source: 'env', files: true }]);
+});
+
+test('FailureLimiter makes a client wait after repeated failures', () => {
+  const limiter = new FailureLimiter(3, 60_000);
+  assert.equal(limiter.retryAfter('a', 0), 0);
+  limiter.fail('a', 0);
+  limiter.fail('a', 10_000);
+  assert.equal(limiter.retryAfter('a', 20_000), 0);
+  limiter.fail('a', 20_000);
+  // Until the oldest failure is a minute old.
+  assert.equal(limiter.retryAfter('a', 20_000), 40);
+  assert.equal(limiter.retryAfter('b', 20_000), 0);
+  assert.equal(limiter.retryAfter('a', 60_000), 0);
+  limiter.fail('a', 60_000);
+  assert.equal(limiter.retryAfter('a', 60_000), 10);
 });
 
 test('BuildQuota takes a per-client limit', () => {

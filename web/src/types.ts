@@ -25,6 +25,43 @@ export interface Overview {
   asu: { url: string } | null;
   /** [扩展] 是否提供「用自己的 GitHub Actions 构建」。 */
   github?: { enabled: boolean } | null;
+  /** [扩展] 是否开启了管理页面（创建、停用本站令牌）。 */
+  admin?: { enabled: boolean } | null;
+}
+
+/** 管理页面上创建的一个本站令牌。令牌本身不在里面，服务器只存它的哈希。 */
+export interface AdminToken {
+  id: string;
+  name: string;
+  builds_per_hour?: number;
+  expires?: string;
+  files: boolean;
+  created: string;
+  disabled: boolean;
+  last_used?: string;
+}
+
+/** 写在服务器配置里的令牌，管理页面上只能看。 */
+export interface ConfiguredToken {
+  name: string;
+  source: 'env' | 'file';
+  builds_per_hour?: number;
+  expires?: string;
+  files: boolean;
+}
+
+export interface AdminTokens {
+  tokens: AdminToken[];
+  configured: ConfiguredToken[];
+  token_required: boolean;
+  allow_files: boolean;
+}
+
+export interface NewTokenSpec {
+  name: string;
+  builds_per_hour?: number;
+  expires?: string;
+  files: boolean;
 }
 
 /** 官方 ASU 的 overview（只列出用到的字段）。 */

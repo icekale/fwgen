@@ -1,0 +1,214 @@
+// 管理页面（#/admin）：站长用管理员密码登录，创建、停用、删除本站令牌。
+import { reactive, ref } from 'vue';
+import {
+  ApiError,
+  adminCreateToken,
+  adminDeleteToken,
+  adminListTokens,
+  adminSetTokenDisabled,
+} from './api';
+import { t } from './i18n';
+import type { AdminToken, ConfiguredToken, NewTokenSpec } from './types';
+
+export const ADMIN_HASH = '#/admin';
+const PASSWORD_KEY = 'fwgen.admin';
+
+/** 当前是否在管理页面。 */
+export const adminOpen = ref(false);
+
+/** 按地址栏决定是否显示管理页面；返回是否在管理页面。 */
+export function syncAdminFromLocation(): boolean {
+  const open = location.hash === ADMIN_HASH;
+  // 离开管理页面时，刚创建的令牌不再留在页面上。
+  if (!open) admin.created = null;
+  adminOpen.value = open;
+  return open;
+}
+
+/** 离开管理页面，回到定制页。 */
+export function closeAdmin(): void {
+  adminOpen.value = false;
+  admin.created = null;
+  if (location.hash === ADMIN_HASH) location.hash = '';
+}
+
+// 管理员密码只放在 sessionStorage 里：关掉这个标签页就没有了，也不会被别的标签页读到。
+function sessionGet(): string {
+  try {
+    return sessionStorage.getItem(PASSWORD_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function sessionSet(value: string): void {
+  try {
+    if (value) sessionStorage.setItem(PASSWORD_KEY, value);
+    else sessionStorage.removeItem(PASSWORD_KEY);
+  } catch {
+    // 存不了就每次重新输入。
+  }
+}
+
+export interface AdminState {
+  /** 已经用密码取到过令牌列表。 */
+  signedIn: boolean;
+  /** 正在请求。 */
+  busy: boolean;
+  error: string;
+  tokens: AdminToken[];
+  configured: ConfiguredToken[];
+  tokenRequired: boolean;
+  allowFiles: boolean;
+  /** 刚创建的令牌。令牌本身只在这里出现一次，服务器不保存它。 */
+  created: { name: string; token: string } | null;
+}
+
+export const admin = reactive<AdminState>({
+  signedIn: false,
+  busy: false,
+  error: '',
+  tokens: [],
+  configured: [],
+  tokenRequired: false,
+  allowFiles: false,
+  created: null,
+});
+
+let password = sessionGet();
+
+export function hasAdminPassword(): boolean {
+  return password !== '';
+}
+
+function forget(): void {
+  password = '';
+  sessionSet('');
+  admin.signedIn = false;
+  admin.tokens = [];
+  admin.configured = [];
+  admin.created = null;
+}
+
+function explain(error: unknown): string {
+  if (!(error instanceof ApiError)) return error instanceof Error ? error.message : String(error);
+  if (error.status === 401) return t('admin.wrongPassword');
+  if (error.status === 429) {
+    return error.retryAfter
+      ? t('admin.tooMany', { minutes: Math.ceil(error.retryAfter / 60) })
+      : t('admin.tooManyNoTime');
+  }
+  if (error.status === 404) return t('admin.notEnabled');
+  if (error.status === 409) return t('admin.nameTaken');
+  if (error.status === 0) return t('build.errorNetwork', { detail: error.detail });
+  return error.detail;
+}
+
+/** 执行一次管理请求；密码不对时退回登录。返回是否成功。 */
+async function run(action: (password: string) => Promise<void>): Promise<boolean> {
+  if (admin.busy) return false;
+  admin.busy = true;
+  admin.error = '';
+  try {
+    await action(password);
+    return true;
+  } catch (error) {
+    // 密码不对（或者服务器换了密码）：不再留着它。
+    if (error instanceof ApiError && error.status === 401) forget();
+    admin.error = explain(error);
+    return false;
+  } finally {
+    admin.busy = false;
+  }
+}
+
+async function load(pass: string): Promise<void> {
+  const data = await adminListTokens(pass);
+  admin.tokens = data.tokens;
+  admin.configured = data.configured;
+  admin.tokenRequired = data.token_required;
+  admin.allowFiles = data.allow_files;
+  admin.signedIn = true;
+}
+
+export async function adminSignIn(value: string): Promise<boolean> {
+  const candidate = value.trim();
+  if (!candidate) return false;
+  password = candidate;
+  const ok = await run(load);
+  if (ok) sessionSet(candidate);
+  else if (!admin.signedIn) password = '';
+  return ok;
+}
+
+/** 刷新页面之后：标签页里还留着密码的话，直接取列表。 */
+export async function adminResume(): Promise<void> {
+  if (password && !admin.signedIn) await run(load);
+}
+
+export function adminRefresh(): Promise<boolean> {
+  return run(load);
+}
+
+export function adminSignOut(): void {
+  forget();
+  admin.error = '';
+}
+
+export function adminCreate(spec: NewTokenSpec): Promise<boolean> {
+  return run(async (pass) => {
+    const made = await adminCreateToken(pass, spec);
+    admin.created = { name: made.entry.name, token: made.token };
+    admin.tokens = [...admin.tokens, made.entry];
+  });
+}
+
+export function adminSetDisabled(id: string, disabled: boolean): Promise<boolean> {
+  return run(async (pass) => {
+    const entry = await adminSetTokenDisabled(pass, id, disabled);
+    admin.tokens = admin.tokens.map((token) => (token.id === id ? entry : token));
+  });
+}
+
+export function adminRemove(id: string): Promise<boolean> {
+  return run(async (pass) => {
+    await adminDeleteToken(pass, id);
+    admin.tokens = admin.tokens.filter((token) => token.id !== id);
+  });
+}
+
+export type TokenStatus = 'active' | 'disabled' | 'expired';
+
+export function tokenStatus(token: { disabled?: boolean; expires?: string }, now = Date.now()): TokenStatus {
+  if (token.disabled) return 'disabled';
+  if (token.expires && Date.parse(token.expires) <= now) return 'expired';
+  return 'active';
+}
+
+/** 有效期的几个选项，单位是天；0 表示不过期。 */
+export const LIFETIME_DAYS = [0, 7, 30, 90, 365] as const;
+
+/** 把表单里填的东西变成创建请求；次数填得不对时返回 null。 */
+export function toSpec(
+  draft: { name: string; buildsPerHour: string; days: number; files: boolean },
+  now = Date.now(),
+): NewTokenSpec | null {
+  const spec: NewTokenSpec = { name: draft.name.trim(), files: draft.files };
+  if (!spec.name) return null;
+  const limit = draft.buildsPerHour.trim();
+  if (limit) {
+    const n = Number(limit);
+    if (!Number.isInteger(n) || n < 1 || n > 100_000) return null;
+    spec.builds_per_hour = n;
+  }
+  if (draft.days > 0) spec.expires = new Date(now + draft.days * 86_400_000).toISOString();
+  return spec;
+}
+
+/** 仅供测试。 */
+export function resetAdmin(): void {
+  forget();
+  admin.error = '';
+  admin.busy = false;
+  password = sessionGet();
+}

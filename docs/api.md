@@ -33,7 +33,8 @@
   "versions": ["25.12.2", "25.12.1", "25.12.0", "24.10.7"],
   "default_version": "25.12.2",
   "asu": { "url": "https://sysupgrade.immortalwrt.org" },
-  "github": { "enabled": true }
+  "github": { "enabled": true },
+  "admin": null
 }
 ```
 
@@ -43,6 +44,7 @@
 - `asu`：未配置官方 ASU 时为 `null`，前端应隐藏后端切换。
 - `github`：**[扩展]** 是否提供「用自己的 GitHub Actions 构建」，关闭时为 `null`。这种构建完全在浏览器和 GitHub 之间进行，
   不经过本文档里的构建接口。
+- `admin`：**[扩展]** 开启了管理页面时为 `{ "enabled": true }`，否则为 `null`。
 - `upstream_url`：当前实际使用的下载服务器（配置了多个时由服务器选出）。
 - `versions`：正式版本从新到旧；开启快照后，后面依次跟各发布分支的快照（如 `25.12-SNAPSHOT`）和开发分支的 `SNAPSHOT`。
   这些名字原样用在下面各接口的 `{version}` 和请求体的 `version` 里。`default_version` 始终是正式版本。
@@ -233,6 +235,36 @@
 
 - `built`、`failed`：跑到结束的构建；`cached`：直接返回已有结果或已在队列里的请求；`rejected`：被限流、队列满或人机验证拒绝的请求。
 - `days` 最多返回最近 30 天，`top_devices` 最多 30 项。不包含任何访客信息。
+
+## 管理接口　[扩展，需要管理员密码]
+
+只有配置了 `FWGEN_ADMIN_PASSWORD` 才存在，否则一律 404。每个请求都要带 `Authorization: Bearer <管理员密码>`
+（访问令牌不行）。没带或密码不对返回 401；同一个访客连续 5 次密码不对后返回 429 和 `retry_after`（秒），
+期间密码正确也不放行。
+
+- `GET /api/v1/admin/tokens`：列出令牌。
+
+  ```json
+  {
+    "status": 200,
+    "tokens": [
+      { "id": "19b30246aea5ee3d", "name": "alice", "builds_per_hour": 20, "expires": "2027-01-10T00:00:00.000Z",
+        "files": false, "created": "2026-12-11T10:00:00.000Z", "disabled": false, "last_used": "2026-12-11T11:00:00.000Z" }
+    ],
+    "configured": [{ "name": "env-1", "source": "env", "files": true }],
+    "token_required": false,
+    "allow_files": true
+  }
+  ```
+
+  `tokens` 是在管理页面上创建的；`configured` 是写在配置里的（`source` 为 `env` 或 `file`），只读。
+  令牌本身和它的哈希都不会返回。
+- `POST /api/v1/admin/tokens`：创建。请求体 `{ "name", "builds_per_hour"?, "expires"?, "files"? }`；
+  `builds_per_hour` 省略表示不限，`expires` 是日期或完整时间，省略表示不过期。
+  成功返回 201 `{ "status": 201, "token": "<48 位十六进制>", "entry": { … } }`，`token` 只在这里出现一次。
+  名称已被占用返回 409。
+- `PATCH /api/v1/admin/tokens/{id}`：请求体 `{ "disabled": true | false }`，停用或启用。
+- `DELETE /api/v1/admin/tokens/{id}`：删除。
 
 ## GET /healthz　[扩展]
 

@@ -1187,6 +1187,90 @@ textarea[aria-invalid='true'] {
   color: var(--danger);
 }
 
+/* ------------------------------------------------------------ admin */
+
+.admin-login {
+  max-width: 520px;
+}
+
+.admin-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.admin-row input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.admin-files {
+  margin: 14px 0;
+}
+
+.new-token {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.new-token h3 {
+  margin-top: 0;
+}
+
+.token-value {
+  flex: 1 1 320px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.admin-table {
+  /* 定位在这里：表头里视觉隐藏的文字是绝对定位的，否则会把整个页面撑宽。 */
+  position: relative;
+  overflow-x: auto;
+}
+
+.admin-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.admin-table th,
+.admin-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.admin-table thead th {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.admin-table tbody th {
+  font-weight: 600;
+}
+
+.admin-table tr.off th,
+.admin-table tr.off td {
+  color: var(--muted);
+}
+
+.admin-actions .link + .link {
+  margin-left: 12px;
+}
+
+.footer-link {
+  margin-left: 10px;
+  color: inherit;
+}
+
 /* ------------------------------------------------------------ steps */
 
 .workspace {

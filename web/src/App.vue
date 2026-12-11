@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { adminOpen, syncAdminFromLocation } from './admin';
 import { build, syncFromLocation } from './build';
+import AdminView from './components/AdminView.vue';
 import BuildView from './components/BuildView.vue';
 import ConfigTools from './components/ConfigTools.vue';
 import DeviceSearch from './components/DeviceSearch.vue';
@@ -65,11 +67,13 @@ async function init(): Promise<void> {
     void loadDevices();
     void loadDeviceInfo();
   }
-  syncFromLocation();
+  if (!adminOpen.value) syncFromLocation();
 }
 
 /** 地址栏变化：可能是分享链接，也可能是某个构建的地址。 */
 function onHashChange(): void {
+  // 管理页面有自己的地址；在它上面时，不去动构建和分享链接。
+  if (syncAdminFromLocation()) return;
   // 服务器信息还没到时先不动，init 会处理当前的地址。
   if (overview.value) consumeShareHash();
   syncFromLocation();
@@ -77,6 +81,7 @@ function onHashChange(): void {
 
 onMounted(() => {
   setLocale(locale.value);
+  syncAdminFromLocation();
   window.addEventListener('hashchange', onHashChange);
   void init();
 });
@@ -86,7 +91,7 @@ onBeforeUnmount(() => {
 });
 
 // 切换视图或分区后回到页面顶部。
-watch([showBuild, currentTab], () => window.scrollTo({ top: 0 }));
+watch([showBuild, currentTab, adminOpen], () => window.scrollTo({ top: 0 }));
 
 // 套用了一份配置（分享链接或文件）：从第一个分区开始看。
 watch(imported, (notice) => {
@@ -111,7 +116,7 @@ watch(imported, (notice) => {
 
       <div class="topbar-tools">
         <div
-          v-if="(overview?.asu || overview?.github?.enabled) && !showBuild"
+          v-if="(overview?.asu || overview?.github?.enabled) && !showBuild && !adminOpen"
           class="segmented"
           role="radiogroup"
           :aria-label="t('backend.label')"
@@ -145,7 +150,9 @@ watch(imported, (notice) => {
   <main class="page">
     <p v-if="notice" class="alert info notice">{{ notice }}</p>
 
-    <section v-if="!overview" class="card center">
+    <AdminView v-if="adminOpen" />
+
+    <section v-else-if="!overview" class="card center">
       <p v-if="overviewLoading" class="muted">{{ t('app.loading') }}</p>
       <template v-else-if="overviewError">
         <p class="alert danger" role="alert">{{ t('app.loadFailed', { detail: overviewError }) }}</p>
@@ -214,7 +221,10 @@ watch(imported, (notice) => {
   </main>
 
   <footer class="footer">
-    <p>{{ t('app.footer') }}</p>
+    <p>
+      {{ t('app.footer') }}
+      <a v-if="overview?.admin?.enabled && !adminOpen" class="footer-link" href="#/admin">{{ t('admin.link') }}</a>
+    </p>
   </footer>
 
   <TokenDialog :open="tokenOpen" @close="tokenOpen = false" />

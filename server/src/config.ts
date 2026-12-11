@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 export const SERVER_VERSION = '0.1.0';
@@ -58,6 +59,11 @@ export interface Config {
   /** JSON file with further tokens; read again whenever it changes. Empty for none. */
   tokensFile: string;
   tokenRequired: boolean;
+  /**
+   * SHA-256 of the administrator password. With it set, the administration page
+   * (creating and revoking tokens) is available; null switches it off.
+   */
+  adminDigest: Buffer | null;
   /** Cloudflare Turnstile keys; visitors without a token must pass the check before a new build. */
   turnstile?: { siteKey: string; secret: string };
   allowFiles: boolean;
@@ -147,7 +153,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   const tokensFile = str(env, 'FWGEN_TOKENS_FILE', '');
   const tokenRequired = bool(env, 'FWGEN_TOKEN_REQUIRED', false);
-  if (tokenRequired && tokens.length === 0 && tokensFile === '') {
+
+  // Either the password itself or, to keep it out of the environment, "sha256:<hex>".
+  const adminRaw = str(env, 'FWGEN_ADMIN_PASSWORD', '');
+  let adminDigest: Buffer | null = null;
+  if (adminRaw !== '') {
+    const hashed = /^sha256:([0-9a-f]{64})$/i.exec(adminRaw);
+    if (hashed) {
+      adminDigest = Buffer.from(hashed[1]!.toLowerCase(), 'hex');
+    } else {
+      if (adminRaw.length < 12) throw new Error('FWGEN_ADMIN_PASSWORD must be at least 12 characters long');
+      if (tokens.includes(adminRaw)) throw new Error('FWGEN_ADMIN_PASSWORD must not be one of FWGEN_TOKENS');
+      adminDigest = createHash('sha256').update(adminRaw).digest();
+    }
+  }
+  // With the administration page, tokens can be created after the server has started.
+  if (tokenRequired && tokens.length === 0 && tokensFile === '' && !adminDigest) {
     throw new Error('FWGEN_TOKEN_REQUIRED is set but FWGEN_TOKENS is empty');
   }
 
@@ -230,6 +251,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     tokens,
     tokensFile: tokensFile === '' ? '' : path.resolve(tokensFile),
     tokenRequired,
+    adminDigest,
     turnstile: siteKey === '' ? undefined : { siteKey, secret },
     allowFiles: bool(env, 'FWGEN_ALLOW_FILES', false),
     maxFilesSizeMb: int(env, 'FWGEN_MAX_FILES_SIZE_MB', 50, 1, 1024),

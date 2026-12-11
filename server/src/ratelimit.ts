@@ -85,3 +85,39 @@ export class BuildQuota {
     }
   }
 }
+
+/**
+ * Slows down guessing: after `max` failures within the window, a client has
+ * to wait until the oldest of them has left it.
+ */
+export class FailureLimiter {
+  private max: number;
+  private windowMs: number;
+  private failures = new Map<string, number[]>();
+
+  constructor(max: number, windowMs: number) {
+    this.max = max;
+    this.windowMs = windowMs;
+  }
+
+  /** Seconds until the client may try again; 0 if it may try now. */
+  retryAfter(client: string, now = Date.now()): number {
+    const recent = (this.failures.get(client) ?? []).filter((t) => now - t < this.windowMs);
+    if (recent.length === 0) this.failures.delete(client);
+    else this.failures.set(client, recent);
+    if (recent.length < this.max) return 0;
+    return Math.max(1, Math.ceil((recent[recent.length - this.max]! + this.windowMs - now) / 1000));
+  }
+
+  fail(client: string, now = Date.now()): void {
+    const recent = this.failures.get(client) ?? [];
+    recent.push(now);
+    this.failures.set(client, recent);
+    // Bounded: a flood of addresses must not grow the table forever.
+    if (this.failures.size > 10_000) {
+      for (const [key, times] of this.failures) {
+        if (times.every((t) => now - t >= this.windowMs)) this.failures.delete(key);
+      }
+    }
+  }
+}

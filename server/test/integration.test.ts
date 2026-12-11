@@ -1265,3 +1265,141 @@ describe('fwgen snapshots on mirrors', { skip }, () => {
     }
   });
 });
+
+describe('fwgen administration', { skip }, () => {
+  const ADMIN = 'admin-password-0123456789';
+  type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  const admin = async (app: App, method: Method, url: string, payload?: unknown, password: string | null = ADMIN) => {
+    const res = await app.server.inject({
+      method,
+      url: `/api/v1/admin${url}`,
+      payload: payload as object | undefined,
+      headers: password === null ? {} : { authorization: `Bearer ${password}` },
+    });
+    return { status: res.statusCode, body: res.json() as Record<string, any>, headers: res.headers };
+  };
+  const trusted = async (app: App, token: string) =>
+    (await call(app, 'GET', '/api/v1/overview', undefined, token)).body.server.trusted as boolean;
+
+  test('is not there unless a password is configured', async () => {
+    const fx = makeFixture();
+    const app = makeApp(fx);
+    await app.init();
+    try {
+      assert.equal((await call(app, 'GET', '/api/v1/overview')).body.admin, null);
+      assert.equal((await admin(app, 'GET', '/tokens')).status, 404);
+      assert.equal((await admin(app, 'POST', '/tokens', { name: 'x' })).status, 404);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('creates, disables and deletes tokens, which work at once and survive a restart', async () => {
+    const fx = makeFixture();
+    const env = { FWGEN_ADMIN_PASSWORD: ADMIN };
+    let app = makeApp(fx, env);
+    await app.init();
+    try {
+      assert.deepEqual((await call(app, 'GET', '/api/v1/overview')).body.admin, { enabled: true });
+
+      // Nothing without the password; an access token is not the password.
+      assert.equal((await admin(app, 'GET', '/tokens', undefined, null)).status, 401);
+      assert.equal((await admin(app, 'GET', '/tokens', undefined, TOKEN)).status, 401);
+      assert.equal((await admin(app, 'POST', '/tokens', { name: 'x' }, 'wrong-password-000')).status, 401);
+
+      const empty = await admin(app, 'GET', '/tokens');
+      assert.equal(empty.status, 200);
+      assert.equal(empty.headers['cache-control'], 'no-store');
+      assert.deepEqual(empty.body.tokens, []);
+      assert.deepEqual(empty.body.configured, [{ name: 'env-1', source: 'env', files: true }]);
+      assert.equal(empty.body.allow_files, true);
+
+      const made = await admin(app, 'POST', '/tokens', { name: 'alice', builds_per_hour: 1, files: true });
+      assert.equal(made.status, 201, JSON.stringify(made.body));
+      const alice = made.body.token as string;
+      assert.match(alice, /^[0-9a-f]{48}$/);
+      assert.equal(made.body.entry.name, 'alice');
+      assert.equal(made.body.entry.sha256, undefined);
+      const id = made.body.entry.id as string;
+
+      // It works straight away, with its own allowance.
+      assert.equal(await trusted(app, alice), true);
+      const post = (pkg: string) => call(app, 'POST', '/api/v1/build', { ...REQUEST, packages: [pkg] }, alice);
+      assert.equal((await post('a')).status, 202);
+      assert.equal((await post('b')).status, 429);
+
+      // The list never gives the token or its hash back, and shows when it was last used.
+      const listed = await admin(app, 'GET', '/tokens');
+      assert.equal(listed.body.tokens.length, 1);
+      assert.ok(!JSON.stringify(listed.body).includes(alice));
+      assert.equal(listed.body.tokens[0].sha256, undefined);
+      assert.equal(listed.body.tokens[0].builds_per_hour, 1);
+      assert.ok(listed.body.tokens[0].last_used);
+
+      assert.equal((await admin(app, 'POST', '/tokens', { name: 'alice' })).status, 409);
+      assert.equal((await admin(app, 'POST', '/tokens', { name: 'env-1' })).status, 409);
+      assert.equal((await admin(app, 'POST', '/tokens', { name: '' })).status, 400);
+      assert.equal((await admin(app, 'POST', '/tokens', { name: 'x', expires: '2020-01-01' })).status, 400);
+
+      // Switched off and on again.
+      assert.equal((await admin(app, 'PATCH', `/tokens/${id}`, { disabled: true })).body.entry.disabled, true);
+      assert.equal(await trusted(app, alice), false);
+      assert.equal((await admin(app, 'PATCH', `/tokens/${id}`, { disabled: false })).status, 200);
+      assert.equal(await trusted(app, alice), true);
+      assert.equal((await admin(app, 'PATCH', `/tokens/${id}`, { disabled: 'yes' })).status, 400);
+      assert.equal((await admin(app, 'PATCH', '/tokens/0000000000000000', { disabled: true })).status, 404);
+
+      // A restart keeps it; the file holds no token.
+      await app.shutdown();
+      const file = path.join(fx.dataDir, 'data', 'tokens.json');
+      assert.ok(!readFileSync(file, 'utf8').includes(alice));
+      app = makeApp(fx, env);
+      await app.init();
+      assert.equal(await trusted(app, alice), true);
+
+      assert.equal((await admin(app, 'DELETE', `/tokens/${id}`)).status, 200);
+      assert.equal(await trusted(app, alice), false);
+      assert.equal((await admin(app, 'DELETE', `/tokens/${id}`)).status, 404);
+      assert.deepEqual((await admin(app, 'GET', '/tokens')).body.tokens, []);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('makes a client wait after repeated wrong passwords', async () => {
+    const fx = makeFixture();
+    const app = makeApp(fx, { FWGEN_ADMIN_PASSWORD: ADMIN });
+    await app.init();
+    try {
+      for (let i = 0; i < 5; i++) {
+        assert.equal((await admin(app, 'GET', '/tokens', undefined, `wrong-password-${i}`)).status, 401);
+      }
+      // Now even the right password has to wait.
+      const blocked = await admin(app, 'GET', '/tokens');
+      assert.equal(blocked.status, 429);
+      assert.ok(blocked.body.retry_after > 800 && blocked.body.retry_after <= 900);
+      assert.equal(blocked.headers['retry-after'], String(blocked.body.retry_after));
+      // The rest of the site is unaffected.
+      assert.equal((await call(app, 'GET', '/api/v1/overview')).status, 200);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('a private site may start without tokens when they can be created on the page', async () => {
+    const fx = makeFixture();
+    const app = makeApp(fx, { FWGEN_ADMIN_PASSWORD: ADMIN, FWGEN_TOKEN_REQUIRED: 'true', FWGEN_TOKENS: '' });
+    await app.init();
+    try {
+      assert.equal((await call(app, 'POST', '/api/v1/build', REQUEST)).status, 401);
+      const made = await admin(app, 'POST', '/tokens', { name: 'first' });
+      assert.equal((await call(app, 'POST', '/api/v1/build', REQUEST, made.body.token)).status, 202);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+});

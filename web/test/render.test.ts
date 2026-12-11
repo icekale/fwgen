@@ -83,6 +83,62 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('administration page', () => {
+  it('is linked from the footer only where the site has one', async () => {
+    state.overview.value = overviewFixture();
+    let html = await render();
+    expect(html).not.toContain('href="#/admin"');
+    // 右上角的入口叫「本站令牌」，免得和 GitHub 令牌混在一起。
+    expect(html).toContain('本站令牌');
+    expect(html).not.toContain('访问令牌');
+
+    state.overview.value = { ...overviewFixture(), admin: { enabled: true } };
+    html = await render();
+    expect(html).toContain('href="#/admin"');
+  });
+
+  it('asks for the password first, then lists the tokens', async () => {
+    const admin = await import('../src/admin');
+    state.overview.value = { ...overviewFixture(), admin: { enabled: true } };
+    admin.adminOpen.value = true;
+    let html = await render();
+    expect(html).toContain('<h2>令牌管理</h2>');
+    expect(html).toContain('id="admin-password"');
+    expect(html).toContain('FWGEN_ADMIN_PASSWORD');
+    expect(html).not.toContain('创建令牌');
+    // 管理页面上没有定制表单，也不再显示去管理页面的链接。
+    expect(html).not.toContain('先选择机型');
+    expect(html).not.toContain('href="#/admin"');
+
+    Object.assign(admin.admin, {
+      signedIn: true,
+      allowFiles: false,
+      tokenRequired: true,
+      tokens: [
+        { id: 'a'.repeat(16), name: 'alice', builds_per_hour: 5, files: true, created: '2026-12-11T10:00:00.000Z', disabled: false, last_used: '2026-12-11T11:00:00.000Z' },
+        { id: 'b'.repeat(16), name: 'bob', files: false, created: '2026-12-10T10:00:00.000Z', disabled: true },
+        { id: 'c'.repeat(16), name: 'carol', files: false, created: '2026-12-09T10:00:00.000Z', disabled: false, expires: '2020-01-01T00:00:00.000Z' },
+      ],
+      configured: [{ name: 'env-1', source: 'env', files: true }],
+      created: { name: 'alice', token: 'f'.repeat(48) },
+    });
+    html = await render();
+    expect(html).not.toContain('id="admin-password"');
+    expect(html).toContain('令牌「alice」已创建');
+    expect(html).toContain('f'.repeat(48));
+    expect(html).toContain('已创建的令牌（3）');
+    for (const text of ['有效', '已停用', '已过期', '还没用过', '不过期', '启用', '停用', '删除']) expect(html, text).toContain(text);
+    expect(html).toContain('FWGEN_TOKEN_REQUIRED');
+    expect(html).toContain('勾了也暂时用不了');
+    expect(html).toContain('配置文件里的令牌');
+    expect(html).toContain('<td>FWGEN_TOKENS</td>');
+
+    // 关掉「刚创建」的提示之后，令牌不再出现在页面上。
+    admin.admin.created = null;
+    expect(await render()).not.toContain('f'.repeat(48));
+  });
+});
+
 describe('form view', () => {
   it('shows a loading state before the overview arrives', async () => {
     state.overviewLoading.value = true;
@@ -128,7 +184,7 @@ describe('form view', () => {
       'Legacy BIOS',
       '首次启动脚本',
       '自定义文件包',
-      '该功能需要有效的访问令牌',
+      '该功能需要有效的本站令牌',
       '构建固件',
       '追加 0 个包，去除 0 个包',
     ]) {
@@ -222,7 +278,7 @@ describe('form view', () => {
     state.overview.value = overviewFixture({ trusted: true });
     const html = await render();
     expect(html).toContain('选择文件');
-    expect(html).not.toContain('该功能需要有效的访问令牌');
+    expect(html).not.toContain('该功能需要有效的本站令牌');
   });
 
   it('hides self-hosted extensions on the official ASU', async () => {
@@ -263,7 +319,7 @@ describe('form view', () => {
     build.build.submitError = { status: 429, detail: 'rate limited', retryAfter: 90 };
     expect(await render()).toContain('请求过于频繁，请在 90 秒后重试');
     build.build.submitError = { status: 401, detail: 'token required' };
-    expect(await render()).toContain('需要有效的访问令牌');
+    expect(await render()).toContain('需要有效的本站令牌');
     build.build.submitError = { status: 529, detail: 'full' };
     expect(await render()).toContain('构建队列已满');
     build.build.submitError = { status: 400, detail: 'Unsupported profile: foo' };
@@ -453,7 +509,7 @@ describe('additions', () => {
 
   it('asks for verification only when the server requires it of this visitor', async () => {
     await withX86();
-    expect(await render()).not.toContain('人机验证');
+    expect(await render()).not.toContain('<strong>人机验证</strong>');
 
     state.overview.value = overviewFixture({ captcha: { provider: 'turnstile', site_key: 'k' } });
     let html = await render();
@@ -462,7 +518,8 @@ describe('additions', () => {
 
     state.overview.value = overviewFixture({ captcha: { provider: 'turnstile', site_key: 'k' }, trusted: true });
     html = await render();
-    expect(html).not.toContain('人机验证');
+    expect(html).not.toContain('<strong>人机验证</strong>');
+    expect(html).not.toContain('请先完成人机验证');
   });
 
   it('offers GitHub Actions as a backend only where the site enables it', async () => {

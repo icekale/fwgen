@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { access, constants } from 'node:fs/promises';
 import path from 'node:path';
@@ -11,12 +11,12 @@ import { type Config, SERVER_VERSION } from './config.ts';
 import { HttpError } from './errors.ts';
 import { ImagebuilderCache } from './imagebuilder.ts';
 import { BuildQueue } from './jobs.ts';
-import { BuildQuota, clientId } from './ratelimit.ts';
+import { BuildQuota, FailureLimiter, clientId } from './ratelimit.ts';
 import { HASH_RE, parseBuildRequest, requestHash } from './request.ts';
 import { killAll } from './run.ts';
 import { Sources, loadSourcesFile } from './sources.ts';
 import { Stats } from './stats.ts';
-import { type Grant, TokenStore } from './tokens.ts';
+import { type Grant, ManagedTokens, TokenStore, parseTokenSpec, sha256 } from './tokens.ts';
 import { Upstream, isSnapshot } from './upstream.ts';
 import { Uploads } from './uploads.ts';
 import { Workspaces } from './workspace.ts';
@@ -42,6 +42,10 @@ const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
 const TURNSTILE_VERIFY_URL = `${TURNSTILE_ORIGIN}/turnstile/v0/siteverify`;
 /** A pre-warming build that failed is not tried again sooner than this. */
 const PREWARM_RETRY_MS = 60 * 60_000;
+
+/** Wrong administrator passwords a client may send before it has to wait. */
+const ADMIN_MAX_FAILURES = 5;
+const ADMIN_FAILURE_WINDOW_MS = 15 * 60_000;
 
 /** How often the choice among several download servers is reviewed. */
 const UPSTREAM_REVIEW_MS = 60 * 60_000;
@@ -71,7 +75,9 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
     else server.log.warn({ candidates, using: upstream.baseUrl }, 'no download server responded');
   };
   const quota = new BuildQuota(cfg.buildsPerHour, path.join(cfg.dataDir, 'quota.json'));
-  const tokens = new TokenStore(cfg.tokens, cfg.tokensFile, server.log);
+  const managed = new ManagedTokens(path.join(cfg.dataDir, 'tokens.json'));
+  const tokens = new TokenStore(cfg.tokens, cfg.tokensFile, server.log, managed);
+  const adminFailures = new FailureLimiter(ADMIN_MAX_FAILURES, ADMIN_FAILURE_WINDOW_MS);
   const stats = new Stats(cfg.dataDir);
   let ready = false;
 
@@ -181,6 +187,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
           default_version: defaultVersion,
           asu: cfg.asuUrl ? { url: cfg.asuUrl } : null,
           github: cfg.githubActions ? { enabled: true } : null,
+          admin: cfg.adminDigest ? { enabled: true } : null,
         };
       });
 
@@ -333,6 +340,69 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
         return { status: 200, ...(await uploads.save(part.file, part.filename)) };
       });
 
+      // The administration page: creating and revoking access tokens. Only with a password configured.
+      const adminDigest = cfg.adminDigest;
+      if (adminDigest) {
+        await api.register(
+          async (admin) => {
+            admin.addHook('onRequest', async (req, reply) => {
+              reply.header('cache-control', 'no-store');
+              const client = clientId(req.ip);
+              const wait = adminFailures.retryAfter(client);
+              if (wait > 0) {
+                reply.header('retry-after', String(wait));
+                throw new HttpError(429, 'Too many failed sign-in attempts; try again later', { retry_after: wait });
+              }
+              const header = req.headers.authorization;
+              const m = typeof header === 'string' ? /^Bearer\s+(\S+)$/i.exec(header) : null;
+              if (!m) throw new HttpError(401, 'The administrator password is required');
+              if (!timingSafeEqual(sha256(m[1]!), adminDigest)) {
+                adminFailures.fail(client);
+                req.log.warn({ client }, 'wrong administrator password');
+                throw new HttpError(401, 'Wrong administrator password');
+              }
+            });
+
+            admin.get('/tokens', async () => ({
+              status: 200,
+              tokens: managed.list().map(({ sha256: _hash, ...rest }) => rest),
+              configured: tokens.configured(),
+              token_required: cfg.tokenRequired,
+              allow_files: cfg.allowFiles,
+            }));
+
+            admin.post('/tokens', async (req, reply) => {
+              const spec = parseTokenSpec(req.body);
+              const taken = new Set(tokens.configured().map((t) => t.name));
+              const { token, entry } = managed.create(spec, taken);
+              req.log.info({ id: entry.id, name: entry.name }, 'access token created');
+              const { sha256: _hash, ...rest } = entry;
+              return reply.code(201).send({ status: 201, token, entry: rest });
+            });
+
+            admin.patch<{ Params: { id: string } }>('/tokens/:id', async (req) => {
+              const body = req.body as { disabled?: unknown } | null;
+              if (typeof body !== 'object' || body === null || typeof body.disabled !== 'boolean') {
+                throw new HttpError(400, 'disabled: must be true or false');
+              }
+              const entry = managed.setDisabled(req.params.id, body.disabled);
+              if (!entry) throw new HttpError(404, 'No such token');
+              req.log.info({ id: entry.id, name: entry.name, disabled: entry.disabled }, 'access token changed');
+              const { sha256: _hash, ...rest } = entry;
+              return { status: 200, entry: rest };
+            });
+
+            admin.delete<{ Params: { id: string } }>('/tokens/:id', async (req) => {
+              const entry = managed.remove(req.params.id);
+              if (!entry) throw new HttpError(404, 'No such token');
+              req.log.info({ id: entry.id, name: entry.name }, 'access token deleted');
+              return { status: 200 };
+            });
+          },
+          { prefix: '/admin' },
+        );
+      }
+
       api.get('/stats', async (req, reply) => {
         reply.header('cache-control', 'no-store');
         const auth = authenticate(req);
@@ -438,7 +508,10 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
     server,
     queue,
     async init() {
-      if (cfg.tokenRequired && tokens.empty) throw new Error('FWGEN_TOKEN_REQUIRED is set but there are no tokens');
+      // With the administration page, the first token can be created once the server is up.
+      if (cfg.tokenRequired && tokens.empty && !cfg.adminDigest) {
+        throw new Error('FWGEN_TOKEN_REQUIRED is set but there are no tokens');
+      }
       await reviewUpstream();
       await workspaces.init();
       await imagebuilders.init();
@@ -457,6 +530,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
       await queue.cleanup();
       await quota.save();
       await stats.save();
+      managed.flush();
       await prewarm();
     },
     async shutdown() {
@@ -465,6 +539,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
       killAll();
       await quota.save();
       await stats.save();
+      managed.flush();
       await server.close();
     },
   };
