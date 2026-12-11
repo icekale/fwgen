@@ -38,7 +38,7 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 某个平台的第一次构建要 5 分钟左右（含下载 ImageBuilder 和软件包），之后同一平台的构建约 2 分钟，容器内存最高用到约 300 MB。
 
 磁盘主要花在缓存的 ImageBuilder 上，各平台差别很大：x86/64 解压后约 230 MB，mediatek/filogic 约 2.4 GB。
-磁盘不宽裕时把 `FWGEN_MAX_IMAGEBUILDERS` 调小（最少 1），代价是换平台时要重新下载。镜像本身约 1 GB。
+磁盘不宽裕时把 `FWGEN_MAX_IMAGEBUILDERS` 调小（最少 1），代价是换平台时要重新下载。镜像本身解开后约 1 GB（下载约 250 MB）。
 
 构建过程中还要临时占用磁盘，自定义根分区越大占得越多：实测 x86 在根分区 2048 MB、两种文件系统、两种引导方式、
 全部虚拟机格式都选上时，一次构建最多临时占用约 5.3 GB，结束后只留下约 500 MB 的镜像。为了不让构建把磁盘写满
