@@ -86,7 +86,7 @@ docker compose up -d
 ## 现状
 
 版本 0.1.0。Docker 部署在 Debian 13（AppArmor 开启）上实际验证过：沙箱开启，完整构建了 x86/64 固件。
-Ubuntu 宿主机还没有验证，见[部署与运维](docs/deploy.md#构建隔离)。
+Ubuntu 24.04 上由 CI 验证沙箱能启动，见[部署与运维](docs/deploy.md#构建隔离)。
 
 本项目与 ImmortalWrt、OpenWrt 官方没有隶属关系。刷机有风险，刷入前请确认固件与设备型号相符，并留好恢复手段。
 

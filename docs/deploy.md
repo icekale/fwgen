@@ -83,7 +83,8 @@ sudo sysctl --system
 沙箱起不来时服务会拒绝启动，并在日志里说明原因。
 
 这套配置实际验证过的环境：Debian 13（内核 6.12，AppArmor 开启）上的 Docker 29，沙箱开启，完整构建了一个 x86/64 固件。
-Ubuntu 宿主机还没有验证，上面那条 sysctl 是按 Ubuntu 的文档写的。
+Ubuntu 24.04 上每次 CI 都会按本文的方式（docker compose、放开上面那条 sysctl、沙箱开启）启动一次服务并确认沙箱可用，
+但没有在那里做过完整构建。
 
 不用 Docker 时需要自己安装 bubblewrap 0.11 或更新的版本（Ubuntu 24.04 自带的是 0.9，要从源码编译，
 做法见 `Dockerfile`）。`FWGEN_SANDBOX=off` 可以关掉沙箱，只适合开发：这时每次构建要完整复制一份
