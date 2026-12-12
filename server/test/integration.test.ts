@@ -21,6 +21,7 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { type App, createApp } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
+import { makeAdb } from './adb.ts';
 
 const UPSTREAM = 'https://upstream.test';
 const TOKEN = 'integration-test-token';
@@ -719,6 +720,17 @@ describe('fwgen extra sources', { skip }, () => {
     fx.extra['https://files.test/pkgs.run'] = () => new Response(new Uint8Array(installer), { status: 200 });
     fx.extra['https://files.test/extra-two-2.0.apk'] = () => new Response('two', { status: 200 });
     fx.extra['https://feed.test/fake_arch/x/index.json'] = () => json({ packages: { 'feed-pkg': '3.0', vim: '9.2' } });
+    fx.extra['https://feed.test/fake_arch/x/packages.adb'] = () =>
+      new Response(new Uint8Array(makeAdb([{ name: 'feed-pkg', size: 3000, depends: ['libc', 'vim'] }, { name: 'vim', size: 1 }])));
+    fx.extra[`${UPSTREAM}/releases/${VERSION}/packages/fake_arch/base/packages.adb`] = () =>
+      new Response(
+        new Uint8Array(
+          makeAdb([
+            { name: 'vim', size: 1000, depends: ['libc', 'libncurses6'], provides: ['vi', 'vim-any'] },
+            { name: 'luci', size: 50 },
+          ]),
+        ),
+      );
 
     const sourcesFile = writeSources(fx, [
       {
@@ -762,6 +774,17 @@ describe('fwgen extra sources', { skip }, () => {
         { name: 'extra-one', title: { zh: '一号', en: 'One' }, source: 'loose' },
         { name: 'feed-pkg', title: { zh: 'feed-pkg', en: 'feed-pkg' }, source: 'feed' },
       ]);
+
+      // Sizes: the official index first, then the feeds; package files by their own size.
+      const sizes = await call(app, 'GET', `/api/v1/meta/${VERSION}/fake/generic/sizes`);
+      assert.equal(sizes.status, 200, JSON.stringify(sizes.body));
+      assert.deepEqual(sizes.body.packages.vim, [1000, 'libncurses6']);
+      assert.deepEqual(sizes.body.packages.luci, [50, '']);
+      assert.deepEqual(sizes.body.packages['feed-pkg'], [3000, 'vim']);
+      assert.deepEqual(sizes.body.packages['extra-two'], [3, '']);
+      assert.equal(typeof sizes.body.packages['extra-one'][0], 'number');
+      assert.deepEqual(sizes.body.provides, { vi: 'vim' });
+      assert.equal((await call(app, 'GET', `/api/v1/meta/${VERSION}/nope/generic/sizes`)).status, 400);
 
       const res = await build(app, { packages: ['extra-one', 'feed-pkg'] });
       assert.equal(res.status, 200, JSON.stringify(res.body));
@@ -1466,6 +1489,30 @@ describe('fwgen administration', { skip }, () => {
       assert.equal((await call(app, 'GET', '/api/v1/overview')).body.admin, null);
       assert.equal((await admin(app, 'GET', '/tokens')).status, 404);
       assert.equal((await admin(app, 'POST', '/tokens', { name: 'x' })).status, 404);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('shows usage and disk figures behind the password', async () => {
+    const fx = makeFixture();
+    const app = makeApp(fx, { FWGEN_ADMIN_PASSWORD: ADMIN });
+    await app.init();
+    try {
+      assert.equal((await admin(app, 'GET', '/stats', undefined, null)).status, 401);
+      assert.equal((await admin(app, 'GET', '/stats', undefined, TOKEN)).status, 401);
+      const res = await build(app, { packages: ['vim'] });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      const stats = await admin(app, 'GET', '/stats');
+      assert.equal(stats.status, 200, JSON.stringify(stats.body));
+      assert.equal(stats.headers['cache-control'], 'no-store');
+      assert.equal(stats.body.totals.built, 1);
+      assert.deepEqual(stats.body.top_devices, [{ device: `${VERSION} fake/generic fake_router`, builds: 1 }]);
+      assert.ok(stats.body.disk.free_mb > 0 && stats.body.disk.total_mb >= stats.body.disk.free_mb);
+      assert.equal(typeof stats.body.disk.used_mb.imagebuilders, 'number');
+      assert.equal(typeof stats.body.disk.used_mb.results, 'number');
+      assert.deepEqual(stats.body.queue, { pending: 0, running: 0, max_pending: stats.body.queue.max_pending });
     } finally {
       await app.shutdown();
       rmSync(fx.dataDir, { recursive: true, force: true });

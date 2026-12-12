@@ -7,7 +7,8 @@ import { pipeline } from 'node:stream/promises';
 import { gunzipSync } from 'node:zlib';
 import { errorMessage } from './errors.ts';
 import { CLEAN_PATH, run } from './run.ts';
-import { seriesOf } from './upstream.ts';
+import { parseApkDetails, parseOpkgDetails, type PackageDetails } from './pkgindex.ts';
+import { seriesOf, usesApk } from './upstream.ts';
 
 export { seriesOf };
 
@@ -139,10 +140,7 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
 
 /** Which package manager a release uses: apk from 25.12 on, opkg before. */
 export function formatFor(version: string): PackageFormat {
-  const series = seriesOf(version);
-  if (series === 'snapshot') return 'apk';
-  const [major = 0, minor = 0] = series.split('.').map(Number);
-  return major > 25 || (major === 25 && minor >= 12) ? 'apk' : 'ipk';
+  return usesApk(version) ? 'apk' : 'ipk';
 }
 
 export function expandUrl(template: string, ctx: SourceContext): string {
@@ -391,6 +389,7 @@ export class Sources {
   private log: Logger;
   private downloads = new Map<string, Promise<CachedDownload>>();
   private indexes = new Map<string, { value: Promise<ExtraIndex>; expires: number }>();
+  private detailSets = new Map<string, { value: Promise<PackageDetails[]>; expires: number }>();
 
   constructor(dataDir: string, sources: Source[], fetchImpl: typeof fetch, log: Logger) {
     this.sources = sources;
@@ -526,6 +525,61 @@ export class Sources {
       if (PACKAGE_NAME_RE.test(name)) packages[name] = typeof version === 'string' ? version : '';
     }
     return packages;
+  }
+
+  /**
+   * Size and dependencies of the packages the extra sources add, one set per
+   * source. For estimates in the page only: like `index`, it never fails, and
+   * leaves out a source that is slow or down.
+   */
+  details(ctx: SourceContext): Promise<PackageDetails[]> {
+    const key = `${ctx.version}|${ctx.target}|${ctx.arch}`;
+    const hit = this.detailSets.get(key);
+    if (hit && hit.expires > Date.now()) return hit.value;
+    const entry = { value: Promise.resolve<PackageDetails[]>([]), expires: Date.now() + INDEX_TTL_MS };
+    entry.value = Promise.all(
+      this.applicable(ctx).map(async (source) => {
+        try {
+          const work = source.type === 'feed' ? this.feedDetails(source, ctx) : this.filesDetails(source, ctx);
+          return await withTimeout(work, INDEX_WAIT_MS);
+        } catch {
+          entry.expires = Date.now() + INDEX_RETRY_MS;
+          return {};
+        }
+      }),
+    );
+    this.detailSets.set(key, entry);
+    if (this.detailSets.size > 64) {
+      const oldest = this.detailSets.keys().next().value;
+      if (oldest !== undefined) this.detailSets.delete(oldest);
+    }
+    return entry.value;
+  }
+
+  private async feedDetails(source: FeedSource, ctx: SourceContext): Promise<PackageDetails> {
+    const base = expandUrl(source.url, ctx);
+    if (source.format === 'apk') {
+      const adb = await this.fetchBody(`${base}/packages.adb`, MAX_INDEX_BYTES, INDEX_TIMEOUT_MS);
+      return adb ? parseApkDetails(adb) : {};
+    }
+    const plain = await this.fetchBody(`${base}/Packages`, MAX_INDEX_BYTES, INDEX_TIMEOUT_MS);
+    if (plain) return parseOpkgDetails(plain.toString('utf8'));
+    const gz = await this.fetchBody(`${base}/Packages.gz`, MAX_INDEX_BYTES, INDEX_TIMEOUT_MS);
+    return gz ? parseOpkgDetails(gunzipSync(gz, { maxOutputLength: MAX_INDEX_BYTES }).toString('utf8')) : {};
+  }
+
+  /** Package files have no index: their size is the file's, and what they depend on is not known. */
+  private async filesDetails(source: FilesSource, ctx: SourceContext): Promise<PackageDetails> {
+    const details: PackageDetails = {};
+    for (const file of source.files) {
+      const cached = await this.download(source, file, ctx);
+      const dir = path.join(this.downloadDir(source, file, ctx), 'pkgs');
+      for (const p of cached.packages) {
+        const info = await lstat(path.join(dir, p.file));
+        if (info.isFile()) details[p.name] = { size: info.size, depends: [], provides: [] };
+      }
+    }
+    return details;
   }
 
   private async filesIndex(source: FilesSource, ctx: SourceContext): Promise<Record<string, string>> {

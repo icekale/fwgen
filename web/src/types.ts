@@ -57,6 +57,26 @@ export interface AdminTokens {
   allow_files: boolean;
 }
 
+/** 一天的构建数字。 */
+export interface StatsDay {
+  built: number;
+  failed: number;
+  cached: number;
+  rejected: number;
+  seconds: number;
+}
+
+/** 管理页面的统计。 */
+export interface AdminStats {
+  since: string;
+  totals: StatsDay & { average_build_seconds: number; failure_rate: number };
+  /** 最近 30 天，键是 UTC 日期（YYYY-MM-DD）。 */
+  days: Record<string, StatsDay>;
+  top_devices: { device: string; builds: number }[];
+  queue: { pending: number; running: number; max_pending: number };
+  disk: { free_mb: number; total_mb: number; min_free_mb: number; used_mb: Record<string, number> };
+}
+
 export interface NewTokenSpec {
   name: string;
   builds_per_hour?: number;

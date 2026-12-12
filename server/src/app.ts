@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { access, constants } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { access, constants, statfs } from 'node:fs/promises';
 import path from 'node:path';
 import compress from '@fastify/compress';
 import multipart from '@fastify/multipart';
@@ -10,6 +11,7 @@ import fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { type Config, SERVER_VERSION } from './config.ts';
 import { HttpError } from './errors.ts';
 import { ImagebuilderCache } from './imagebuilder.ts';
+import type { PackageDetails } from './pkgindex.ts';
 import { BuildQueue } from './jobs.ts';
 import { BuildQuota, FailureLimiter, clientId } from './ratelimit.ts';
 import { HASH_RE, parseBuildRequest, requestHash } from './request.ts';
@@ -20,6 +22,25 @@ import { type Grant, ManagedTokens, TokenStore, parseTokenSpec, sha256 } from '.
 import { Upstream, isSnapshot } from './upstream.ts';
 import { Uploads } from './uploads.ts';
 import { Workspaces } from './workspace.ts';
+
+/** What the server keeps on disk, by purpose, for the administration page. */
+const DATA_PARTS: [string, string][] = [
+  ['imagebuilders', 'ib'],
+  ['results', 'store'],
+  ['packages', 'pkgcache'],
+  ['sources', 'sources'],
+  ['work', 'work'],
+];
+
+/** Megabytes under a directory, or undefined if it cannot be measured in a few seconds. */
+function dirSizeMb(dir: string): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    execFile('du', ['-sm', '--', dir], { timeout: 8_000 }, (err, stdout) => {
+      const mb = Number(/^(\d+)\s/.exec(String(stdout))?.[1]);
+      resolve(err || !Number.isFinite(mb) ? undefined : mb);
+    });
+  });
+}
 
 export interface App {
   server: FastifyInstance;
@@ -227,6 +248,21 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
         },
       );
 
+      // [extension] How big packages are and what they pull in, for the size estimates in the page.
+      api.get<{ Params: { version: string; target: string; subtarget: string } }>(
+        '/meta/:version/:target/:subtarget/sizes',
+        async (req, reply) => {
+          const { version, target, subtarget } = req.params;
+          await upstream.assertTarget(version, target, subtarget);
+          let extra: PackageDetails[] = [];
+          if (sources.configured) {
+            const arch = (await upstream.profiles(version, target, subtarget)).arch_packages;
+            extra = await sources.details({ version, target: `${target}/${subtarget}`, arch });
+          }
+          return sendJson(reply, await upstream.sizesText(version, target, subtarget, extra));
+        },
+      );
+
       api.post('/build', async (req, reply) => {
         reply.header('cache-control', 'no-store');
         const auth = authenticate(req);
@@ -382,6 +418,22 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
               token_required: cfg.tokenRequired,
               allow_files: cfg.allowFiles,
             }));
+
+            admin.get('/stats', async () => {
+              const fsInfo = await statfs(cfg.dataDir);
+              const mb = (blocks: number) => Math.round((blocks * fsInfo.bsize) / (1024 * 1024));
+              const sizes = await Promise.all(DATA_PARTS.map(([, dir]) => dirSizeMb(path.join(cfg.dataDir, dir))));
+              const used: Record<string, number> = {};
+              DATA_PARTS.forEach(([name], i) => {
+                if (sizes[i] !== undefined) used[name] = sizes[i];
+              });
+              return {
+                status: 200,
+                queue: { ...queue.counts(), max_pending: cfg.maxPending },
+                disk: { free_mb: mb(fsInfo.bavail), total_mb: mb(fsInfo.blocks), min_free_mb: cfg.minFreeMb, used_mb: used },
+                ...stats.report(),
+              };
+            });
 
             admin.post('/tokens', async (req, reply) => {
               const spec = parseTokenSpec(req.body);

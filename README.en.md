@@ -18,14 +18,16 @@ The page is available in Chinese and English; the documentation under `docs/` is
 
 - **Every official device**, searchable by name or model; releases, and optionally snapshots.
 - **Packages**: common add-ons grouped by category, any other package by name, removal of default packages,
-  themes.
+  themes. Each add-on shows roughly how much space it takes, the firmware size is estimated, and presets
+  (main router, side router, soft router with Docker) fill in a common set in one click.
 - **System settings**: LAN address, password, hostname, bypass-router mode, PPPoE, WiFi, IPv6 off, HTTPS for
   the web interface. They become a first-boot script that is written into the firmware and shown in full on
   the page; your own script can be appended.
 - **Image options**: root partition size; for x86 the filesystem, boot method and VM disk formats.
 - **Three ways to build**, switchable on the page (see below).
 - **Third-party package sources** configured by the site; the example file sets up iStore and Nikki.
-- **Access tokens**, handed out and revoked on a password-protected administration page.
+- **Administration page** behind a password: hand out and revoke access tokens, and see build counts,
+  failure rate, the most built devices and disk use.
 - **Save and share**: export the settings to a file or a link (no passwords or tokens in either); recent
   builds are remembered in the browser.
 

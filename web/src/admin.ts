@@ -4,11 +4,12 @@ import {
   ApiError,
   adminCreateToken,
   adminDeleteToken,
+  adminFetchStats,
   adminListTokens,
   adminSetTokenDisabled,
 } from './api';
 import { t } from './i18n';
-import type { AdminToken, ConfiguredToken, NewTokenSpec } from './types';
+import type { AdminStats, AdminToken, ConfiguredToken, NewTokenSpec, StatsDay } from './types';
 
 export const ADMIN_HASH = '#/admin';
 const PASSWORD_KEY = 'fwgen.admin';
@@ -62,6 +63,8 @@ export interface AdminState {
   allowFiles: boolean;
   /** 刚创建的令牌。令牌本身只在这里出现一次，服务器不保存它。 */
   created: { name: string; token: string } | null;
+  /** 统计；旧版服务器没有这个接口时为 null。 */
+  stats: AdminStats | null;
 }
 
 export const admin = reactive<AdminState>({
@@ -73,6 +76,7 @@ export const admin = reactive<AdminState>({
   tokenRequired: false,
   allowFiles: false,
   created: null,
+  stats: null,
 });
 
 let password = sessionGet();
@@ -88,6 +92,7 @@ function forget(): void {
   admin.tokens = [];
   admin.configured = [];
   admin.created = null;
+  admin.stats = null;
 }
 
 function explain(error: unknown): string {
@@ -129,6 +134,12 @@ async function load(pass: string): Promise<void> {
   admin.tokenRequired = data.token_required;
   admin.allowFiles = data.allow_files;
   admin.signedIn = true;
+  // 统计拿不到不影响管理令牌。
+  try {
+    admin.stats = await adminFetchStats(pass);
+  } catch {
+    admin.stats = null;
+  }
 }
 
 export async function adminSignIn(value: string): Promise<boolean> {
@@ -181,6 +192,32 @@ export function adminRemove(id: string): Promise<boolean> {
     await adminDeleteToken(pass, id);
     admin.tokens = admin.tokens.filter((token) => token.id !== id);
   });
+}
+
+export interface DayBar {
+  /** UTC 日期，YYYY-MM-DD。 */
+  date: string;
+  /** 真正跑完的构建（成功 + 失败）。 */
+  builds: number;
+  failed: number;
+}
+
+/** 最近 `count` 天（含今天，UTC）每天的构建数，没有记录的日子补 0。 */
+export function dailyBars(days: Record<string, StatsDay>, count = 30, now = Date.now()): DayBar[] {
+  const bars: DayBar[] = [];
+  for (let i = count - 1; i >= 0; i--) {
+    const date = new Date(now - i * 86_400_000).toISOString().slice(0, 10);
+    const day = days[date];
+    bars.push({ date, builds: day ? day.built + day.failed : 0, failed: day?.failed ?? 0 });
+  }
+  return bars;
+}
+
+/** 秒数写成「3 分 20 秒」这类。 */
+export function durationText(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const m = Math.floor(s / 60);
+  return m > 0 ? t('admin.stats.minSec', { m, s: s % 60 }) : t('admin.stats.sec', { s });
 }
 
 export type TokenStatus = 'active' | 'disabled' | 'expired';

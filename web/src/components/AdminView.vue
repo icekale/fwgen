@@ -16,6 +16,7 @@ import {
   tokenStatus,
 } from '../admin';
 import { copyText } from '../clipboard';
+import AdminStats from './AdminStats.vue';
 import { locale, t, type MessageKey } from '../i18n';
 import { formatServerTime } from '../time';
 import type { AdminToken } from '../types';
@@ -106,6 +107,8 @@ const sorted = computed(() => [...admin.tokens].sort((a, b) => b.created.localeC
         <button type="button" class="btn" @click="admin.created = null">{{ t('config.dismiss') }}</button>
       </div>
     </section>
+
+    <AdminStats />
 
     <section class="card">
       <h2>{{ t('admin.createTitle') }}</h2>

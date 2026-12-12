@@ -60,6 +60,20 @@
 | `GET /api/v1/meta/{version}/overview` | `releases/{version}/.overview.json` |
 | `GET /api/v1/meta/{version}/{target}/{subtarget}/profiles` | `releases/{version}/targets/{target}/{subtarget}/profiles.json` |
 | `GET /api/v1/meta/{version}/{target}/{subtarget}/packages` | 各软件源 `index.json` 的合并结果 |
+| `GET /api/v1/meta/{version}/{target}/{subtarget}/sizes`　[扩展] | 各软件源 `packages.adb`（25.12 起）或 `Packages.gz`（24.10）里的文件大小和依赖 |
+
+`sizes` 给页面估算固件体积用：
+
+```json
+{
+  "packages": { "dockerd": [29135642, "ca-certificates containerd iptables …"], "luci": [777, "luci-app-package-manager luci-light"] },
+  "provides": { "dnsmasq": "dnsmasq-full", "libopenssl": "libopenssl3" }
+}
+```
+
+`packages` 的值是 [包文件的字节数, 依赖的包名（空格分隔，略去 libc）]；`provides` 是虚拟包名到提供它的包。
+同名的包以目标平台自己的软件源为准，其次是内核模块、各软件源，最后是本站的额外软件源
+（文件形式的额外软件只有文件大小，不知道依赖）。读不到的索引直接略过，所以这只是参考，不决定实际装什么。
 
 `overview`：
 
@@ -265,6 +279,14 @@
   名称已被占用返回 409。
 - `PATCH /api/v1/admin/tokens/{id}`：请求体 `{ "disabled": true | false }`，停用或启用。
 - `DELETE /api/v1/admin/tokens/{id}`：删除。
+- `GET /api/v1/admin/stats`：统计，内容同下面的 `GET /api/v1/stats`，另加磁盘情况：
+
+  ```json
+  "disk": { "free_mb": 9681, "total_mb": 40188, "min_free_mb": 2048,
+            "used_mb": { "imagebuilders": 2253, "results": 2458, "packages": 203, "sources": 1, "work": 1 } }
+  ```
+
+  `used_mb` 是数据目录里各部分的大小，量不出来（例如超过几秒）的那一项会缺省。
 
 ## GET /healthz　[扩展]
 

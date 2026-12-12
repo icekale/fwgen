@@ -7,6 +7,7 @@ import { goTab, nextTab, tabOfBlocker } from '../nav';
 import { explainServer } from '../servermsg';
 import { blockers, buildRequest, canSubmit, captchaConfig, requestPackages } from '../state';
 import CaptchaBox from './CaptchaBox.vue';
+import SizeEstimate from './SizeEstimate.vue';
 
 const emit = defineEmits<{ token: [] }>();
 
@@ -101,6 +102,7 @@ async function submit(): Promise<void> {
     <div class="submit-row">
       <div class="submit-info">
         <strong>{{ t('build.summary', counts) }}</strong>
+        <SizeEstimate compact />
         <small>
           {{ t('build.remember') }}
           <template v-if="captchaConfig && captchaStatus === 'solved'">{{ t('captcha.solved') }}</template>

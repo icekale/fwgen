@@ -8,6 +8,8 @@ import { loadConfig } from '../src/config.ts';
 import { HttpError } from '../src/errors.ts';
 import { applyImageOptions, packageError, parseManifest, resolvePackages } from '../src/imagebuild.ts';
 import { writeInside } from '../src/jobs.ts';
+import { parseApkDetails, parseOpkgDetails, relationName, toSizeIndex } from '../src/pkgindex.ts';
+import { makeAdb } from './adb.ts';
 import { CLEAN_PATH, run } from '../src/run.ts';
 import { BuildQuota, FailureLimiter, clientId } from '../src/ratelimit.ts';
 import { parseBuildRequest, requestHash } from '../src/request.ts';
@@ -633,4 +635,70 @@ test('Stats counts outcomes per day and per device', () => {
   assert.equal(report.totals.average_build_seconds, 30);
   assert.equal(report.days['2026-12-11']?.built, 1);
   assert.deepEqual(report.top_devices[0], { device: '25.12.2 x86/64 generic', builds: 2 });
+});
+
+// ---------------------------------------------------------------- package sizes
+
+test('an opkg index gives sizes, dependencies and what a package stands in for', () => {
+  const text = [
+    'Package: dnsmasq-full\nVersion: 2.90-r1\nDepends: libc, libubus20250102, kmod-ipt-ipset (>= 6.6)\nProvides: dnsmasq\nSize: 215000\nInstalled-Size: 400000',
+    'Package: no-size\nVersion: 1',
+    'Package: bad name!\nSize: 5',
+    'Package: plain\nSize: 12',
+  ].join('\n\n');
+  const details = parseOpkgDetails(text);
+  assert.deepEqual(Object.keys(details), ['dnsmasq-full', 'plain']);
+  assert.deepEqual(details['dnsmasq-full'], {
+    size: 215000,
+    depends: ['libc', 'libubus20250102', 'kmod-ipt-ipset'],
+    provides: ['dnsmasq'],
+  });
+  assert.deepEqual(details['plain'], { size: 12, depends: [], provides: [] });
+});
+
+test('an apk index is read in both its plain and its compressed form', () => {
+  const packages = [
+    { name: 'dockerd', size: 29_135_642, depends: ['libc', 'containerd', 'kmod-veth=6.12.1-r1', '!docker-old'], provides: ['dockerd-any'] },
+    { name: 'containerd', size: 400_000_000, depends: ['runc>=1.3'] },
+    { name: 'dnsmasq-full', size: 215_512, provides: ['dnsmasq=2.90', 'dnsmasq-full-any'] },
+    { name: 'x'.repeat(300), size: 1 },
+  ];
+  for (const compressed of [true, false]) {
+    const details = parseApkDetails(makeAdb(packages, compressed));
+    assert.deepEqual(details['dockerd'], {
+      size: 29_135_642,
+      depends: ['libc', 'containerd', 'kmod-veth'],
+      provides: ['dockerd-any'],
+    });
+    // Too large for an inline integer: stored apart and referred to.
+    assert.equal(details['containerd']!.size, 400_000_000);
+    assert.deepEqual(details['containerd']!.depends, ['runc']);
+    assert.deepEqual(details['dnsmasq-full']!.provides, ['dnsmasq', 'dnsmasq-full-any']);
+    assert.equal(details['x'.repeat(300)]!.size, 1);
+  }
+});
+
+test('something that is not an apk index is refused rather than misread', () => {
+  const good = makeAdb([{ name: 'vim', size: 5, depends: ['libc'] }], false);
+  assert.throws(() => parseApkDetails(Buffer.from('<html>not found</html>')), /cannot read the apk index/);
+  assert.throws(() => parseApkDetails(Buffer.alloc(0)), /cannot read the apk index/);
+  assert.throws(() => parseApkDetails(Buffer.from('ADBdgarbage that does not inflate')), /./);
+  assert.throws(() => parseApkDetails(good.subarray(0, good.length - 24)), /cannot read the apk index/);
+  // Every offset pointing past the end: an error, never a read outside the buffer.
+  const wild = Buffer.from(good);
+  wild.writeUInt32LE(0xe0ffffff, 16);
+  assert.throws(() => parseApkDetails(wild), /cannot read the apk index/);
+});
+
+test('the size index sent to the page keeps the first index a name appears in', () => {
+  const index = toSizeIndex([
+    { vim: { size: 10, depends: ['libc', 'libncurses6'], provides: ['vi', 'vim-any'] } },
+    { vim: { size: 99, depends: [], provides: [] }, 'vim-full': { size: 30, depends: ['libc'], provides: ['vi'] } },
+  ]);
+  assert.deepEqual({ ...index.packages }, { vim: [10, 'libncurses6'], 'vim-full': [30, ''] });
+  assert.deepEqual({ ...index.provides }, { vi: 'vim vim-full' });
+  assert.equal(relationName('libfoo (>= 1.2)'), 'libfoo');
+  assert.equal(relationName('libfoo>=1.2'), 'libfoo');
+  assert.equal(relationName('!libfoo'), '');
+  assert.equal(relationName('so:libc.so.6'), '');
 });

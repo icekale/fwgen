@@ -17,7 +17,7 @@ import StepNav from './components/StepNav.vue';
 import SubmitBar from './components/SubmitBar.vue';
 import SystemOptions from './components/SystemOptions.vue';
 import TokenDialog from './components/TokenDialog.vue';
-import { LOCALES, locale, setLocale, t, type Locale } from './i18n';
+import { LOCALES, locale, setLocale, t, type Locale, type MessageKey } from './i18n';
 import { currentTab, deviceReady, goTab, hasImageTab } from './nav';
 import {
   asuError,
@@ -51,7 +51,17 @@ const notice = computed(() => overview.value?.site?.notice ?? '');
 /** 表单页还是构建页。提交中（还没拿到 hash）仍停留在表单页。 */
 const showBuild = computed(() => build.phase !== 'idle' && build.phase !== 'submitting');
 
-watch(siteTitle, (title) => (document.title = title), { immediate: true });
+// 构建的进展也写进标签页标题：切到别的标签页时，不开通知也看得到。
+const TITLE_MARKS: Partial<Record<typeof build.phase, MessageKey>> = {
+  running: 'title.running',
+  done: 'title.done',
+  failed: 'title.failed',
+};
+const pageTitle = computed(() => {
+  const mark = adminOpen.value ? undefined : TITLE_MARKS[build.phase];
+  return mark ? `${t(mark)} · ${siteTitle.value}` : siteTitle.value;
+});
+watch(pageTitle, (title) => (document.title = title), { immediate: true });
 
 function onLocale(event: Event): void {
   setLocale((event.target as HTMLSelectElement).value as Locale);

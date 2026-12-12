@@ -5,14 +5,19 @@ import { locale, t, type MessageKey } from '../i18n';
 import { pkgGroup, pkgQuery } from '../nav';
 import { buildGroups, pickedEntries, searchEntries, type PkgEntry, type PkgGroupId } from '../pkgview';
 import PackageInput from './PackageInput.vue';
+import SizeEstimate from './SizeEstimate.vue';
+import { formatMb } from '../sizes';
+import { PRESETS } from '../presets';
 import {
   activeThemes,
   availableCatalog,
   availableProxies,
   availableThemes,
   defaultPackages,
+  applyPreset,
   featuredPackages,
   form,
+  packageCost,
   parsedCustom,
   pkgIndex,
   unknownCustom,
@@ -60,6 +65,11 @@ const visible = computed<PkgEntry[]>(() =>
 );
 const picked = computed(() => pickedEntries(groups.value, selected.value, themes.value));
 
+/** 显示中的插件各要多装多少；只为看得见的那些算。 */
+const costs = computed(() => new Map(visible.value.map((entry) => [entry.name, packageCost(entry.name)])));
+/** 10 MB 以上的插件标出来：小闪存的机型很可能放不下。 */
+const HEAVY_BYTES = 10 * 1024 * 1024;
+
 function isOn(entry: PkgEntry): boolean {
   return entry.group === 'themes' ? themes.value.has(entry.name) : selected.value.has(entry.name);
 }
@@ -91,6 +101,19 @@ function restoreDefaults(): void {
 <template>
   <section class="card">
     <h2>{{ t('pkg.section') }}</h2>
+    <SizeEstimate />
+
+    <div class="block presets">
+      <div class="block-head">
+        <h3>{{ t('preset.title') }}</h3>
+      </div>
+      <p class="hint">{{ t('preset.hint') }}</p>
+      <div class="preset-list">
+        <button v-for="preset in PRESETS" :key="preset.id" type="button" class="btn small" @click="applyPreset(preset)">
+          {{ t(`preset.${preset.id}` as MessageKey) }}
+        </button>
+      </div>
+    </div>
 
     <div class="block">
       <div class="block-head">
@@ -138,6 +161,14 @@ function restoreDefaults(): void {
         >
           <span class="tile-title">{{ entry.title }}</span>
           <span class="tile-name">{{ entry.name }}</span>
+          <span
+            v-if="costs.get(entry.name) !== undefined"
+            class="tile-size"
+            :class="{ heavy: (costs.get(entry.name) ?? 0) >= HEAVY_BYTES }"
+            :title="t('size.tileTitle')"
+          >
+            +{{ formatMb(costs.get(entry.name) ?? 0) }}
+          </span>
         </button>
       </div>
       <p v-else-if="searching" class="muted">{{ t('pkg.noMatch') }}</p>

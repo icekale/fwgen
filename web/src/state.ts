@@ -8,6 +8,7 @@ import {
   fetchOverview,
   fetchPackages,
   fetchProfiles,
+  fetchSizes,
   type Backend,
 } from './api';
 import { captchaToken, type CaptchaConfig } from './captcha';
@@ -25,6 +26,8 @@ import {
 } from './formdata';
 import { locale, type MessageKey } from './i18n';
 import { composePackages, parsePackageText, unknownPackages, type PackageIndex } from './packages';
+import { missingInPreset, presetChanges, type Preset } from './presets';
+import { addedBytes, cleanSizeIndex, closure, estimateFirmware, officialImageSize, type SizeEstimate, type SizeIndex } from './sizes';
 import { buildDeviceEntries, type DeviceEntry } from './search';
 import { decodeShare, parseShareHash } from './share';
 import { randomSalt, sha512crypt } from './sha512crypt';
@@ -113,7 +116,11 @@ export function resetForm(): void {
 // ---------------------------------------------------------------- 导入配置
 
 export interface ImportNotice {
-  source: 'file' | 'link';
+  source: 'file' | 'link' | 'preset';
+  /** 套用的预设（source 为 preset 时）。 */
+  preset?: Preset['id'];
+  /** 预设里这个机型装不了、被略过的插件。 */
+  skipped?: string[];
   /** 配置没能套用（文件或链接的内容不对）。 */
   failed: boolean;
   /** 配置里带了自定义首次启动脚本：提醒用户先检查。 */
@@ -171,6 +178,24 @@ export function applyConfig(fields: Partial<FormState> | null, source: ImportNot
     }
   }
   imported.value = { source, failed: false, hasScript: !!form.customScript.trim(), versionDropped };
+}
+
+/** 套用一个预设；可以撤销。 */
+export function applyPreset(preset: Preset): void {
+  beforeImport = snapshotForm();
+  canUndoImport.value = true;
+  Object.assign(
+    form,
+    presetChanges(preset, { index: pkgIndex.value, rootfs: showRootfs.value, maxRootfs: limits.value.maxRootfs }),
+  );
+  imported.value = {
+    source: 'preset',
+    preset: preset.id,
+    skipped: missingInPreset(preset, pkgIndex.value),
+    failed: false,
+    hasScript: false,
+    versionDropped: '',
+  };
 }
 
 export function undoImport(): void {
@@ -378,6 +403,8 @@ export const featuredPackages = computed<FeaturedPackage[]>(() => {
 });
 export const deviceLoading = ref(false);
 export const deviceError = ref('');
+/** 软件包大小和依赖；拿不到时为 null，界面上就不显示体积。 */
+export const sizeIndex = ref<SizeIndex | null>(null);
 
 let deviceSeq = 0;
 
@@ -386,6 +413,7 @@ export async function loadDeviceInfo(): Promise<void> {
   const version = form.version;
   const device = form.device;
   profiles.value = null;
+  sizeIndex.value = null;
   officialIndex.value = null;
   extraIndex.value = {};
   featuredAll.value = [];
@@ -395,6 +423,13 @@ export async function loadDeviceInfo(): Promise<void> {
     return;
   }
   deviceLoading.value = true;
+  // 体积只是参考：慢一点或拿不到都不耽误别的。
+  fetchSizes(version, device.target).then(
+    (value) => {
+      if (seq === deviceSeq) sizeIndex.value = cleanSizeIndex(value);
+    },
+    () => undefined,
+  );
   try {
     const [p, pkgs] = await Promise.all([
       fetchProfiles(version, device.target),
@@ -723,6 +758,34 @@ export const requestPackages = computed<string[]>(() =>
     addZhI18n: form.addZhI18n,
   }),
 );
+
+// ---------------------------------------------------------------- 体积估算
+
+/** 保留下来的出厂包连同依赖：估算单个插件的体积时以它为基础。 */
+const baseInstalled = computed<Set<string> | null>(() => {
+  const index = sizeIndex.value;
+  if (!index || !profiles.value) return null;
+  const removed = new Set(form.removedDefaults);
+  return closure(
+    defaultPackages.value.filter((name) => !removed.has(name)),
+    index,
+  );
+});
+
+/** 在出厂包之外再装这个包要多出的字节数；不知道时为 undefined。 */
+export function packageCost(name: string): number | undefined {
+  const index = sizeIndex.value;
+  const base = baseInstalled.value;
+  if (!index || !base || !(name in index.packages || name in index.provides)) return undefined;
+  return addedBytes(name, base, index);
+}
+
+/** 整个固件的估算；数据不全时为 null。 */
+export const firmwareEstimate = computed<SizeEstimate | null>(() => {
+  const index = sizeIndex.value;
+  if (!index || !profiles.value || !targetProfile.value) return null;
+  return estimateFirmware(defaultPackages.value, requestPackages.value, index, officialImageSize(targetProfile.value.images));
+});
 
 /** 阻止提交的问题（字段校验之外的整体条件也在这里）。 */
 export const blockers = computed<FieldError[]>(() => {

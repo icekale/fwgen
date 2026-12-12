@@ -1,6 +1,7 @@
 // HTTP 访问层。自建后端与官方 ASU 共用一套提交/轮询函数。
 import type {
   AdminToken,
+  AdminStats,
   AdminTokens,
   AsuOverview,
   BuildRequest,
@@ -109,6 +110,11 @@ export function fetchPackages(version: string, target: string): Promise<Packages
   return getJson<PackagesResponse>(`/api/v1/meta/${seg(version)}/${seg(target)}/packages`);
 }
 
+/** [扩展] 软件包大小和依赖，用来估算固件体积。 */
+export function fetchSizes(version: string, target: string): Promise<unknown> {
+  return getJson<unknown>(`/api/v1/meta/${seg(version)}/${seg(target)}/sizes`);
+}
+
 /**
  * 把一次构建请求/轮询的响应归一成 BuildResponse。
  * 200（完成）、202（排队/构建中）和带 JSON 说明的 500（构建失败）都是正常结果，
@@ -213,6 +219,12 @@ export async function adminSetTokenDisabled(password: string, id: string, disabl
   const json = await adminCall(password, 'PATCH', `/tokens/${encodeURIComponent(id)}`, { disabled });
   if (!isRecord(json.entry)) throw new ApiError(502, 'Unexpected response');
   return json.entry as unknown as AdminToken;
+}
+
+export async function adminFetchStats(password: string): Promise<AdminStats> {
+  const json = await adminCall(password, 'GET', '/stats');
+  if (!isRecord(json.totals) || !isRecord(json.days) || !isRecord(json.disk)) throw new ApiError(502, 'Unexpected response');
+  return json as unknown as AdminStats;
 }
 
 export async function adminDeleteToken(password: string, id: string): Promise<void> {

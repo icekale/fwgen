@@ -1,8 +1,10 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import type { Config } from './config.ts';
 import { HttpError, errorMessage } from './errors.ts';
+import { parseApkDetails, parseOpkgDetails, toSizeIndex, type PackageDetails } from './pkgindex.ts';
 
 export const RELEASE_RE = /^\d+\.\d+\.\d+$/;
 /** "SNAPSHOT" is the development branch; "25.12-SNAPSHOT" is the tip of a release branch. */
@@ -92,6 +94,14 @@ export function isVersion(version: string): boolean {
 export function seriesOf(version: string): string {
   const m = /^(\d+\.\d+)[.-]/.exec(version);
   return m ? m[1]! : 'snapshot';
+}
+
+/** Whether a release uses apk (25.12 and later, and snapshots) rather than opkg. */
+export function usesApk(version: string): boolean {
+  const series = seriesOf(version);
+  if (series === 'snapshot') return true;
+  const [major = 0, minor = 0] = series.split('.').map(Number);
+  return major > 25 || (major === 25 && minor >= 12);
 }
 
 /** Where a version lives on the download server. */
@@ -461,16 +471,8 @@ export class Upstream {
       const arch = profiles.arch_packages;
       if (!/^[A-Za-z0-9_.+-]+$/.test(arch)) throw new HttpError(502, 'Upstream reports an invalid architecture');
 
-      const base = releasePath(version);
       const ttl = this.ttl(version);
-      const sources = this.cfg.feeds.map((feed) => `${base}/packages/${arch}/${feed}/index.json`);
-      sources.push(`${base}/targets/${target}/${subtarget}/packages/index.json`);
-      const k = profiles.linux_kernel;
-      if (k && [k.version, k.release, k.vermagic].every((s) => /^[A-Za-z0-9._-]+$/.test(String(s)))) {
-        sources.push(
-          `${base}/targets/${target}/${subtarget}/kmods/${k.version}-${k.release}-${k.vermagic}/index.json`,
-        );
-      }
+      const sources = this.indexDirs(version, target, subtarget, profiles).map((dir) => `${dir}/index.json`);
 
       const indexes = await Promise.all(
         sources.map(async (src) => {
@@ -490,6 +492,51 @@ export class Upstream {
       }
       return { architecture: arch, packages };
     });
+  }
+
+  /** The directories on the download server that hold a target's package indexes. */
+  private indexDirs(version: string, target: string, subtarget: string, profiles: ProfilesJson): string[] {
+    const base = releasePath(version);
+    // The target's own packages first: where a name appears twice, the first index read wins.
+    const dirs = [`${base}/targets/${target}/${subtarget}/packages`];
+    const k = profiles.linux_kernel;
+    if (k && [k.version, k.release, k.vermagic].every((s) => /^[A-Za-z0-9._-]+$/.test(String(s)))) {
+      dirs.push(`${base}/targets/${target}/${subtarget}/kmods/${k.version}-${k.release}-${k.vermagic}`);
+    }
+    for (const feed of this.cfg.feeds) dirs.push(`${base}/packages/${profiles.arch_packages}/${feed}`);
+    return dirs;
+  }
+
+  /**
+   * Size and dependencies of every package in the official indexes of a
+   * target, one set per index. Shown as estimates only, so an index that is
+   * missing or unreadable is simply left out.
+   */
+  async packageDetails(version: string, target: string, subtarget: string): Promise<PackageDetails[]> {
+    return this.memoize(`details:${version}:${target}/${subtarget}`, this.ttl(version), async () => {
+      const profiles = await this.profiles(version, target, subtarget);
+      if (!/^[A-Za-z0-9_.+-]+$/.test(profiles.arch_packages)) throw new HttpError(502, 'Upstream reports an invalid architecture');
+      const ttl = this.ttl(version);
+      const apk = usesApk(version);
+      const sets = await Promise.all(
+        this.indexDirs(version, target, subtarget, profiles).map(async (dir) => {
+          try {
+            if (apk) return parseApkDetails(await this.bytes(`${dir}/packages.adb`, ttl));
+            const gz = await this.bytes(`${dir}/Packages.gz`, ttl);
+            return parseOpkgDetails(gunzipSync(gz, { maxOutputLength: MAX_BODY_BYTES }).toString('utf8'));
+          } catch (err) {
+            if (err instanceof HttpError && err.status !== 404) throw err;
+            return {};
+          }
+        }),
+      );
+      return sets;
+    });
+  }
+
+  /** Serialised size index of a target: what `packageDetails` found, in the compact form the page reads. */
+  async sizesText(version: string, target: string, subtarget: string, extra: PackageDetails[] = []): Promise<string> {
+    return JSON.stringify(toSizeIndex([...(await this.packageDetails(version, target, subtarget)), ...extra]));
   }
 
   /** Locates the ImageBuilder archive of a target and its published checksum. */
