@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { gunzipSync } from 'node:zlib';
 import { errorMessage } from './errors.ts';
 import { CLEAN_PATH, run } from './run.ts';
+import { checkArchive, DiskBudget, interruptible } from './limits.ts';
 import { parseApkDetails, parseOpkgDetails, type PackageDetails } from './pkgindex.ts';
 import { seriesOf, usesApk } from './upstream.ts';
 
@@ -387,11 +388,13 @@ export class Sources {
   private root: string;
   private fetchImpl: typeof fetch;
   private log: Logger;
-  private downloads = new Map<string, Promise<CachedDownload>>();
+  private downloads = new Map<string, { task: Promise<CachedDownload>; users: number; stop: AbortController }>();
+  private disk: DiskBudget;
   private indexes = new Map<string, { value: Promise<ExtraIndex>; expires: number }>();
   private detailSets = new Map<string, { value: Promise<PackageDetails[]>; expires: number }>();
 
-  constructor(dataDir: string, sources: Source[], fetchImpl: typeof fetch, log: Logger) {
+  constructor(dataDir: string, sources: Source[], fetchImpl: typeof fetch, log: Logger, disk: DiskBudget) {
+    this.disk = disk;
     this.sources = sources;
     this.root = path.join(dataDir, 'sources');
     this.fetchImpl = fetchImpl;
@@ -592,7 +595,7 @@ export class Sources {
   }
 
   /** Resolves everything a build for `ctx` takes from the extra sources. */
-  async prepare(ctx: SourceContext): Promise<ExtraSet> {
+  async prepare(ctx: SourceContext, signal: AbortSignal): Promise<ExtraSet> {
     const set: ExtraSet = { format: formatFor(ctx.version), repositories: [], keys: [], files: [], notes: [] };
     for (const source of this.applicable(ctx)) {
       if (source.type === 'feed') {
@@ -604,7 +607,8 @@ export class Sources {
       }
       for (const file of source.files) {
         try {
-          const cached = await withTimeout(this.download(source, file, ctx), PREPARE_WAIT_MS);
+          signal.throwIfAborted();
+          const cached = await this.download(source, file, ctx, AbortSignal.any([signal, AbortSignal.timeout(PREPARE_WAIT_MS)]));
           const dir = path.join(this.downloadDir(source, file, ctx), 'pkgs');
           for (const p of cached.packages) {
             if (set.files.some((f) => f.name === p.file)) continue;
@@ -612,6 +616,7 @@ export class Sources {
           }
           set.notes.push(`Extra packages from "${source.id}": ${cached.packages.map((p) => p.name).join(' ')}`);
         } catch (err) {
+          signal.throwIfAborted();
           this.log.warn({ source: source.id, err: errorMessage(err) }, 'extra package source is unavailable');
           set.notes.push(`Extra package source "${source.id}" is unavailable; its packages cannot be installed`);
         }
@@ -627,17 +632,30 @@ export class Sources {
   }
 
   /** Returns the cached copy of a download, fetching or refreshing it when needed. */
-  private download(source: FilesSource, file: SourceFile, ctx: SourceContext): Promise<CachedDownload> {
+  private async download(source: FilesSource, file: SourceFile, ctx: SourceContext, signal?: AbortSignal): Promise<CachedDownload> {
     const url = expandUrl(file.url, ctx);
     const dir = this.downloadDir(source, file, ctx);
-    const pending = this.downloads.get(dir);
-    if (pending) return pending;
-    const task = this.downloadInto(dir, url, source.format, file).finally(() => this.downloads.delete(dir));
-    this.downloads.set(dir, task);
-    return task;
+    let pending = this.downloads.get(dir);
+    if (pending?.stop.signal.aborted) {
+      await pending.task.catch(() => {});
+      pending = this.downloads.get(dir);
+    }
+    signal?.throwIfAborted();
+    if (!pending) {
+      const stop = new AbortController();
+      const task = this.downloadInto(dir, url, source.format, file, stop.signal).finally(() => this.downloads.delete(dir));
+      pending = { task, users: 0, stop };
+      this.downloads.set(dir, pending);
+    }
+    pending.users++;
+    try {
+      return await (signal ? interruptible(pending.task, signal) : pending.task);
+    } finally {
+      if (--pending.users === 0 && signal?.aborted) pending.stop.abort(signal.reason);
+    }
   }
 
-  private async downloadInto(dir: string, url: string, format: PackageFormat, file: SourceFile): Promise<CachedDownload> {
+  private async downloadInto(dir: string, url: string, format: PackageFormat, file: SourceFile, stop: AbortSignal): Promise<CachedDownload> {
     const metaFile = path.join(dir, 'meta.json');
     let cached: CachedDownload | undefined;
     try {
@@ -650,10 +668,13 @@ export class Sources {
     }
 
     const tmp = `${dir}.tmp-${randomBytes(6).toString('hex')}`;
-    await mkdir(path.join(tmp, 'pkgs'), { recursive: true });
+    const release = await this.disk.reserve(file.unpack ? 1536 : 256);
+    const monitor = this.disk.monitor(DOWNLOAD_TIMEOUT_MS + EXTRACT_TIMEOUT_MS);
+    const signal = AbortSignal.any([stop, monitor.signal]);
     try {
+      await mkdir(path.join(tmp, 'pkgs'), { recursive: true });
       const archive = path.join(tmp, 'download');
-      const sha256 = await this.fetchToFile(url, archive);
+      const sha256 = await this.fetchToFile(url, archive, signal);
       if (file.sha256 && sha256 !== file.sha256) {
         throw new Error(`checksum mismatch for ${url} (expected ${file.sha256}, got ${sha256})`);
       }
@@ -661,8 +682,8 @@ export class Sources {
       if (file.unpack) {
         const unpacked = path.join(tmp, 'unpacked');
         await mkdir(unpacked);
-        await this.unpack(archive, unpacked, tmp);
-        await this.collect(unpacked, path.join(tmp, 'pkgs'), format, found);
+        await this.unpack(archive, unpacked, tmp, signal);
+        await this.collect(unpacked, path.join(tmp, 'pkgs'), format, found, signal);
         await rm(unpacked, { recursive: true, force: true });
       } else {
         const name = decodeURIComponent(new URL(url).pathname.split('/').pop() ?? '');
@@ -676,6 +697,7 @@ export class Sources {
 
       const packages: CachedDownload['packages'] = [];
       for (const name of found.sort()) {
+        signal.throwIfAborted();
         const parsed = parsePackageFileName(name);
         if (!parsed) continue;
         packages.push({ file: name, sha256: await sha256File(path.join(tmp, 'pkgs', name)), ...parsed });
@@ -692,12 +714,15 @@ export class Sources {
       // An unpinned download that could not be refreshed keeps serving its last good copy.
       if (cached && !file.sha256) return cached;
       throw err;
+    } finally {
+      monitor.close();
+      release();
     }
   }
 
-  private async fetchToFile(url: string, dest: string): Promise<string> {
+  private async fetchToFile(url: string, dest: string, signal: AbortSignal): Promise<string> {
     const res = await this.fetchImpl(url, {
-      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]),
       headers: { 'user-agent': 'fwgen' },
     });
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} for ${url}`);
@@ -709,12 +734,12 @@ export class Sources {
       hash.update(chunk);
       if (size > MAX_DOWNLOAD_BYTES) body.destroy(new Error(`${url} exceeds the size limit`));
     });
-    await pipeline(body, createWriteStream(dest));
+    await pipeline(body, createWriteStream(dest), { signal });
     return hash.digest('hex');
   }
 
   /** Unpacks a tar.gz, zip or makeself archive. Nothing from the archive is executed. */
-  private async unpack(archive: string, into: string, scratch: string): Promise<void> {
+  private async unpack(archive: string, into: string, scratch: string, signal: AbortSignal): Promise<void> {
     const handle = await open(archive, 'r');
     let head: Buffer;
     let size: number;
@@ -736,8 +761,11 @@ export class Sources {
       const offset = makeselfPayloadOffset(head, size);
       if (offset < 0) throw new Error('unsupported archive (expected tar.gz, zip or a makeself .run file)');
       tarball = path.join(scratch, 'payload');
-      await pipeline(createReadStream(archive, { start: offset }), createWriteStream(tarball));
+      await pipeline(createReadStream(archive, { start: offset }), createWriteStream(tarball), { signal });
       kind = 'tar';
+    }
+    if (!(await checkArchive(tarball, kind, MAX_UNPACKED_FILE_BYTES, MAX_ARCHIVE_ENTRIES, signal))) {
+      throw new Error('archive is invalid or exceeds the unpacked size or entry limit');
     }
     const command =
       kind === 'zip'
@@ -747,18 +775,20 @@ export class Sources {
       cwd: scratch,
       env: { PATH: CLEAN_PATH, LC_ALL: 'C' },
       timeoutMs: EXTRACT_TIMEOUT_MS,
+      signal,
     });
     if (result.code !== 0) throw new Error('the archive could not be unpacked');
   }
 
   /** Copies the package files found anywhere under `dir` into `dest`. */
-  private async collect(dir: string, dest: string, format: PackageFormat, found: string[], seen = { n: 0 }): Promise<void> {
+  private async collect(dir: string, dest: string, format: PackageFormat, found: string[], signal: AbortSignal, seen = { n: 0 }): Promise<void> {
     for (const name of await readdir(dir)) {
+      signal.throwIfAborted();
       if (++seen.n > MAX_ARCHIVE_ENTRIES) throw new Error('the archive has too many entries');
       const full = path.join(dir, name);
       const info = await lstat(full);
       if (info.isDirectory()) {
-        await this.collect(full, dest, format, found, seen);
+        await this.collect(full, dest, format, found, signal, seen);
       } else if (info.isFile() && PACKAGE_FILE_RE.test(name) && name.endsWith(`.${format}`) && !found.includes(name)) {
         await copyFile(full, path.join(dest, name));
         found.push(name);

@@ -181,6 +181,9 @@ describe('githubConnect', () => {
 });
 
 describe('githubDispatch', () => {
+  beforeEach(() => {
+    server.on('GET', REPO, () => ({ body: { private: true, default_branch: 'main' } }));
+  });
   const url = `${REPO}/actions/workflows/fwgen-build.yml/dispatches`;
   const fileUrl = `${REPO}/contents/${WORKFLOW_PATH}`;
   const dispatches = () => server.calls.filter((call) => call.url === url);
@@ -189,6 +192,17 @@ describe('githubDispatch', () => {
   function installed(): void {
     server.on('GET', fileUrl, () => ({ body: { sha: 'abc', content: base64(workflowYaml()) } }));
   }
+
+  it('checks current visibility and branch before sending the script', async () => {
+    installed();
+    server.on('GET', REPO, () => ({ body: { private: false, default_branch: 'changed' } }));
+    await expect(githubDispatch(TARGET, REQUEST)).rejects.toMatchObject({ status: 403 });
+    expect(dispatches()).toHaveLength(0);
+    server.on('GET', REPO, () => ({ body: { private: true, default_branch: 'changed' } }));
+    server.on('POST', url, () => ({ status: 204, body: null }));
+    await githubDispatch(TARGET, REQUEST);
+    expect(dispatches()[0]?.body).toMatchObject({ ref: 'changed' });
+  });
 
   it('starts a run on the default branch with the request and a fresh identifier', async () => {
     installed();
@@ -282,6 +296,7 @@ describe('githubBuildStatus', () => {
   }
 
   it('waits for a run that was just started to show up, but not for one it never started', async () => {
+    server.on('GET', REPO, () => ({ body: { private: true, default_branch: 'main' } }));
     vi.useFakeTimers({ toFake: ['Date'] });
     server.on('GET', runsUrl, () => ({ body: { workflow_runs: [] } }));
     // 没触发过的标识（写错的、早就清掉的）：直接说找不到。

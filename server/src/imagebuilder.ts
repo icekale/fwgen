@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { type Config, OFFICIAL_UPSTREAM_URL } from './config.ts';
 import { errorMessage } from './errors.ts';
 import { applyImageOptions } from './imagebuild.ts';
+import { DiskBudget, interruptible } from './limits.ts';
 import type { ImageOptions } from './request.ts';
 import { CLEAN_PATH, run } from './run.ts';
 import type { ExtraSet } from './sources.ts';
@@ -52,14 +53,16 @@ export class ImagebuilderCache {
   private upstream: Upstream;
   private root: string;
   private fetchImpl: typeof fetch;
-  private preparing = new Map<string, Promise<void>>();
+  private preparing = new Map<string, { task: Promise<void>; controller: AbortController; users: number }>();
+  private disk: DiskBudget;
   /** ImageBuilders being deleted right now, by key. */
   private removing = new Map<string, Promise<void>>();
   private leases = new Map<string, number>();
   /** Called with the key of every ImageBuilder that is deleted. */
   onEvict: (key: string) => Promise<void> = async () => {};
 
-  constructor(cfg: Config, upstream: Upstream, fetchImpl: typeof fetch = fetch) {
+  constructor(cfg: Config, upstream: Upstream, fetchImpl: typeof fetch = fetch, disk = new DiskBudget(cfg)) {
+    this.disk = disk;
     this.cfg = cfg;
     this.upstream = upstream;
     this.root = path.join(cfg.dataDir, 'ib');
@@ -79,12 +82,12 @@ export class ImagebuilderCache {
    * rebuilt upstream every day, so theirs are kept per checksum: a new
    * snapshot is a new ImageBuilder, and the old one ages out.
    */
-  async acquire(version: string, target: string, onDownload?: () => void): Promise<ImagebuilderLease> {
+  async acquire(version: string, target: string, onDownload?: () => void, signal = new AbortController().signal): Promise<ImagebuilderLease> {
     const [t, s] = target.split('/') as [string, string];
     let name = target.replace('/', '-');
     let info;
     if (isSnapshot(version)) {
-      info = await this.upstream.imagebuilder(version, t, s);
+      info = await interruptible(this.upstream.imagebuilder(version, t, s), signal);
       name += `@${info.sha256.slice(0, 16)}`;
     }
     const key = `${version}/${name}`;
@@ -103,19 +106,40 @@ export class ImagebuilderCache {
     };
 
     try {
-      await this.removing.get(key)?.catch(() => {});
+      const removal = this.removing.get(key);
+      if (removal) await interruptible(removal, signal);
+      signal.throwIfAborted();
       if (!(await this.ready(marker))) {
-        let task = this.preparing.get(key);
-        if (!task) {
-          onDownload?.();
-          info ??= await this.upstream.imagebuilder(version, t, s);
-          task = this.fetch(info, dir, `${version} ${target}`).finally(() => this.preparing.delete(key));
-          this.preparing.set(key, task);
-        } else {
-          onDownload?.();
+        onDownload?.();
+        let pending = this.preparing.get(key);
+        if (pending?.controller.signal.aborted) {
+          await interruptible(pending.task.catch(() => {}), signal);
+          pending = this.preparing.get(key);
         }
-        await task;
+        signal.throwIfAborted();
+        if (!pending) {
+          const controller = new AbortController();
+          const task = (async () => {
+            if (await this.ready(marker)) return;
+            const source = info ?? await interruptible(this.upstream.imagebuilder(version, t, s), controller.signal);
+            const unreserve = await this.disk.reserve(3072, undefined, (enough) => this.prune(enough, controller.signal));
+            try {
+              await this.fetch(source, dir, `${version} ${target}`, controller.signal);
+            } finally {
+              unreserve();
+            }
+          })().finally(() => this.preparing.delete(key));
+          pending = { task, controller, users: 0 };
+          this.preparing.set(key, pending);
+        }
+        pending.users++;
+        try {
+          await interruptible(pending.task, signal);
+        } finally {
+          if (--pending.users === 0 && signal.aborted) pending.controller.abort(signal.reason);
+        }
       }
+      signal.throwIfAborted();
       const now = new Date();
       await utimes(marker, now, now).catch(() => {});
       return { dir, key, release };
@@ -133,16 +157,17 @@ export class ImagebuilderCache {
     }
   }
 
-  private async fetch(info: { name: string; sha256: string; url: string }, dir: string, label: string): Promise<void> {
+  private async fetch(info: { name: string; sha256: string; url: string }, dir: string, label: string, signal: AbortSignal): Promise<void> {
     const tmp = path.join(this.root, `.tmp-${randomBytes(8).toString('hex')}`);
     const archive = `${tmp}.archive`;
     try {
-      await this.download(info.url, archive, info.sha256);
+      await this.download(info.url, archive, info.sha256, signal);
       await mkdir(tmp, { recursive: true });
       const result = await run('tar', ['-xf', archive, '-C', tmp, '--strip-components=1', '--no-same-owner'], {
         cwd: this.root,
         env: { PATH: CLEAN_PATH, LC_ALL: 'C' },
         timeoutMs: EXTRACT_TIMEOUT_MS,
+        signal,
       });
       if (result.code !== 0) throw new Error(`could not extract ${info.name}`);
       await writeFile(
@@ -160,9 +185,9 @@ export class ImagebuilderCache {
     }
   }
 
-  private async download(url: string, dest: string, sha256: string): Promise<void> {
+  private async download(url: string, dest: string, sha256: string, signal: AbortSignal): Promise<void> {
     const res = await this.fetchImpl(url, {
-      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]),
       headers: { 'user-agent': 'fwgen' },
     });
     if (!res.ok || !res.body) throw new Error(`download failed with HTTP ${res.status}`);
@@ -174,7 +199,7 @@ export class ImagebuilderCache {
       hash.update(chunk);
       if (size > MAX_ARCHIVE_BYTES) body.destroy(new Error('archive exceeds the size limit'));
     });
-    await pipeline(body, createWriteStream(dest));
+    await pipeline(body, createWriteStream(dest), { signal });
     const actual = hash.digest('hex');
     if (actual !== sha256) throw new Error(`checksum mismatch (expected ${sha256}, got ${actual})`);
   }
@@ -192,6 +217,7 @@ export class ImagebuilderCache {
     root: string,
     image: ImageOptions | undefined,
     extras?: ExtraSet,
+    signal = new AbortController().signal,
   ): Promise<string[]> {
     const notes: string[] = [];
     const config = await readFile(path.join(dir, '.config'), 'utf8');
@@ -204,7 +230,7 @@ export class ImagebuilderCache {
       } catch {
         continue;
       }
-      content = content.replaceAll(OFFICIAL_UPSTREAM_URL, await this.upstream.baseUrlFor(version));
+      content = content.replaceAll(OFFICIAL_UPSTREAM_URL, await interruptible(this.upstream.baseUrlFor(version), signal));
       const apk = name === 'repositories';
       if (extras && extras.repositories.length > 0 && extras.format === (apk ? 'apk' : 'ipk')) {
         const lines = extras.repositories.join('\n');
@@ -224,6 +250,7 @@ export class ImagebuilderCache {
     if (extras && extras.files.length > 0) {
       await mkdir(path.join(root, 'packages'), { recursive: true });
       for (const file of extras.files) {
+        signal.throwIfAborted();
         if (await exists(path.join(dir, 'packages', file.name))) {
           notes.push(`Extra package file ${file.name} was skipped: the ImageBuilder ships a file of that name`);
           continue;
@@ -239,7 +266,7 @@ export class ImagebuilderCache {
   }
 
   /** Deletes ImageBuilders that are unusable or beyond the configured limit, least recently used first. */
-  async prune(): Promise<void> {
+  async prune(enough?: () => Promise<boolean>, signal?: AbortSignal): Promise<void> {
     const entries: { key: string; dir: string; usedAt: number }[] = [];
     let versions: string[];
     try {
@@ -252,10 +279,10 @@ export class ImagebuilderCache {
       // Recorded before the first await: a build that asks for this ImageBuilder while it
       // is being deleted waits for the deletion and then fetches it again, instead of
       // starting on a directory that is half gone.
-      const task = rm(dir, { recursive: true, force: true }).finally(() => this.removing.delete(key));
+      const task = rm(dir, { recursive: true, force: true })
+        .then(() => this.onEvict(key)).finally(() => this.removing.delete(key));
       this.removing.set(key, task);
       await task;
-      await this.onEvict(key);
     };
     for (const version of versions) {
       if (version.startsWith('.')) continue;
@@ -269,11 +296,17 @@ export class ImagebuilderCache {
         const dir = path.join(this.root, version, name);
         const key = `${version}/${name}`;
         const marker = path.join(dir, MARKER);
-        if (await this.ready(marker)) entries.push({ key, dir, usedAt: (await stat(marker)).mtimeMs });
+        signal?.throwIfAborted();
+        const info = await stat(marker).catch(() => undefined);
+        if (info?.isFile() && await this.ready(marker)) entries.push({ key, dir, usedAt: info.mtimeMs });
         else await remove(key, dir);
       }
     }
-    entries.sort((a, b) => b.usedAt - a.usedAt);
-    for (const entry of entries.slice(this.cfg.maxImagebuilders)) await remove(entry.key, entry.dir);
+    entries.sort((older, newer) => older.usedAt - newer.usedAt);
+    for (const [index, entry] of entries.entries()) {
+      if (enough ? await enough() : entries.length - index <= this.cfg.maxImagebuilders) break;
+      signal?.throwIfAborted();
+      await remove(entry.key, entry.dir);
+    }
   }
 }

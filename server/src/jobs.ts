@@ -1,10 +1,11 @@
 import { createWriteStream, type WriteStream } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Config } from './config.ts';
 import { HttpError, errorMessage } from './errors.ts';
 import { packageError, parseManifest, resolvePackages } from './imagebuild.ts';
 import type { ImagebuilderCache, ImagebuilderLease } from './imagebuilder.ts';
+import { DiskBudget, interruptible, ResourceError } from './limits.ts';
 import { type BuildRequest, HASH_RE } from './request.ts';
 import { CLEAN_PATH, run } from './run.ts';
 import { type Sources, formatFor } from './sources.ts';
@@ -84,7 +85,6 @@ const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const MAX_CAPTURE_BYTES = 1024 * 1024;
 const RESPONSE_LOG_BYTES = 256 * 1024;
 const LOG_CHUNK_BYTES = 64 * 1024;
-const MB = 1024 * 1024;
 /**
  * Disk a build with a custom root partition can need while it runs, per megabyte of
  * that partition: the unpacked images of every filesystem and boot method exist side
@@ -92,7 +92,6 @@ const MB = 1024 * 1024;
  * defaults allow (x86, 2048 MB, both filesystems, both boot methods, every format).
  */
 const DISK_PER_ROOTFS_MB = 3;
-const DISK_CHECK_INTERVAL_MS = 3000;
 
 /** Writes one build's output to disk: the combined live log plus stdout and stderr on their own. */
 class JobLog {
@@ -170,12 +169,13 @@ async function readTail(file: string, maxBytes: number): Promise<string> {
  * directories. The directory is served to visitors, and a link in it would
  * make the server hand out whatever the link points at.
  */
-async function keepPlainFiles(dir: string): Promise<void> {
+async function keepPlainFiles(dir: string, signal: AbortSignal): Promise<void> {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
+    signal.throwIfAborted();
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       await chmod(full, 0o755);
-      await keepPlainFiles(full);
+      await keepPlainFiles(full, signal);
     } else if (entry.isFile()) {
       await chmod(full, 0o644);
     } else {
@@ -184,11 +184,12 @@ async function keepPlainFiles(dir: string): Promise<void> {
   }
 }
 
-async function directorySize(dir: string): Promise<number> {
+async function directorySize(dir: string, signal: AbortSignal): Promise<number> {
   let total = 0;
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) total += await directorySize(full);
+    signal.throwIfAborted();
+    if (entry.isDirectory()) total += await directorySize(full, signal);
     else if (entry.isFile()) total += (await stat(full)).size;
   }
   return total;
@@ -214,11 +215,13 @@ export class BuildQueue {
 
   private jobs = new Map<string, Job>();
   private pending: string[] = [];
-  private running = new Set<string>();
+  private running = new Map<string, Promise<void>>();
   /** Queued jobs whose directory is still being set up; they must not start yet. */
   private preparing = new Set<string>();
+  private removing = new Map<string, Promise<void>>();
   private persistChain: Promise<void> = Promise.resolve();
   private stopped = false;
+  private disk: DiskBudget;
 
   constructor(
     cfg: Config,
@@ -228,7 +231,9 @@ export class BuildQueue {
     sources: Sources,
     workspaces: Workspaces,
     log: Logger,
+    disk = new DiskBudget(cfg),
   ) {
+    this.disk = disk;
     this.cfg = cfg;
     this.upstream = upstream;
     this.imagebuilders = imagebuilders;
@@ -312,7 +317,7 @@ export class BuildQueue {
   /** Jobs a client has waiting or running. */
   activeFor(client: string): number {
     let n = 0;
-    for (const hash of [...this.pending, ...this.running]) {
+    for (const hash of new Set([...this.pending, ...this.running.keys()])) {
       if (this.jobs.get(hash)?.client === client) n++;
     }
     return n;
@@ -353,6 +358,8 @@ export class BuildQueue {
   private async resetJobDir(job: Job): Promise<void> {
     const dir = this.jobDir(job.hash);
     try {
+      await this.running.get(job.hash);
+      await this.removing.get(job.hash);
       await removeTree(dir);
       await mkdir(dir, { recursive: true });
       await this.persist(job);
@@ -385,8 +392,7 @@ export class BuildQueue {
       if (index < 0) return;
       const [hash] = this.pending.splice(index, 1) as [string];
       const job = this.jobs.get(hash)!;
-      this.running.add(hash);
-      void this.execute(job)
+      const task = this.execute(job)
         .catch((err) => {
           // execute() deals with a failed build itself; this is the server failing to
           // record one. The job must still end, or it would hold its slot forever.
@@ -403,6 +409,7 @@ export class BuildQueue {
           this.running.delete(hash);
           this.pump();
         });
+      this.running.set(hash, task);
     }
   }
 
@@ -456,7 +463,7 @@ export class BuildQueue {
     } else {
       job.state = 'failed';
       job.stage = 'failed';
-      if (failure instanceof BuildError) {
+      if (failure instanceof BuildError || failure instanceof ResourceError) {
         job.detail = failure.message;
       } else {
         job.detail = 'The build server hit an internal error';
@@ -485,17 +492,11 @@ export class BuildQueue {
     }
   }
 
-  /** Megabytes free on the disk the data directory is on. */
-  private async freeMb(): Promise<number> {
-    const { bavail, bsize } = await statfs(this.cfg.dataDir);
-    return (bavail * bsize) / MB;
-  }
-
   private async make(
     ws: Workspace,
     args: string[],
     log: JobLog,
-    deadline: number,
+    signal: AbortSignal,
   ): Promise<{ code: number | null; timedOut: boolean; stdout: string; stderr: string }> {
     log.write('stdout', `\n$ make ${args.join(' ')}\n`);
     const captured = { stdout: [] as Buffer[], stderr: [] as Buffer[], bytes: 0 };
@@ -506,39 +507,14 @@ export class BuildQueue {
         captured.bytes += chunk.length;
       }
     };
-    // A build that is about to fill the disk is stopped: a full disk takes down far more
-    // than this one build (other builds, the server's own records, whatever else the
-    // machine runs).
-    const stop = new AbortController();
-    let diskLow = false;
-    const watch = setInterval(() => {
-      void this.freeMb().then(
-        (free) => {
-          if (free < this.cfg.minFreeMb / 2 && !diskLow) {
-            diskLow = true;
-            this.log.error({ freeMb: Math.round(free) }, 'disk almost full; stopping a build');
-            stop.abort();
-          }
-        },
-        () => {},
-      );
-    }, DISK_CHECK_INTERVAL_MS);
-    let result;
-    try {
-      result = await ws.run(['make', ...args], {
-        timeoutMs: deadline - Date.now(),
-        onStdout: capture('stdout'),
-        onStderr: capture('stderr'),
-        signal: stop.signal,
-      });
-    } finally {
-      clearInterval(watch);
-    }
-    if (diskLow) {
-      throw new BuildError(
-        'The build was stopped because the build server ran low on disk space; try a smaller root partition or fewer image formats, or try again later',
-      );
-    }
+    signal.throwIfAborted();
+    const result = await ws.run(['make', ...args], {
+      timeoutMs: this.cfg.jobTimeoutSec * 1000,
+      onStdout: capture('stdout'),
+      onStderr: capture('stderr'),
+      signal,
+    });
+    signal.throwIfAborted();
     return {
       ...result,
       stdout: Buffer.concat(captured.stdout).toString('utf8'),
@@ -547,29 +523,35 @@ export class BuildQueue {
   }
 
   private async build(job: Job, log: JobLog): Promise<BuildResult> {
-    const { request, hash } = job;
-    const deadline = Date.now() + this.cfg.jobTimeoutSec * 1000;
-    const [target, subtarget] = request.target.split('/') as [string, string];
-
-    // Refused up front when the disk could not take it; watched while it runs (see make())
-    // because other builds and other software use the same disk.
-    const needMb = this.cfg.minFreeMb + Math.ceil((request.rootfs_size_mb ?? 0) * DISK_PER_ROOTFS_MB);
-    if ((await this.freeMb()) < needMb) {
-      throw new BuildError(
-        request.rootfs_size_mb
-          ? 'The build server does not have the disk space for a root partition of this size right now; choose a smaller one or try again later'
-          : 'The build server is low on disk space; try again later',
-      );
+    const monitor = this.disk.monitor(this.cfg.jobTimeoutSec * 1000);
+    const size = job.request.rootfs_size_mb;
+    let release: (() => void) | undefined;
+    try {
+      release = await this.disk.reserve(Math.max(512, (size ?? 0) * DISK_PER_ROOTFS_MB), size
+        ? 'The build server does not have the disk space for a root partition of this size right now; choose a smaller one or try again later'
+        : undefined);
+      return await this.runBuild(job, log, monitor.signal);
+    } catch (error) {
+      monitor.signal.throwIfAborted();
+      throw error;
+    } finally {
+      release?.();
+      monitor.close();
     }
+  }
+
+  private async runBuild(job: Job, log: JobLog, signal: AbortSignal): Promise<BuildResult> {
+    const { request, hash } = job;
+    const [target, subtarget] = request.target.split('/') as [string, string];
 
     let profiles;
     let lease: ImagebuilderLease;
     try {
-      profiles = await this.upstream.profiles(request.version, target, subtarget);
+      profiles = await interruptible(this.upstream.profiles(request.version, target, subtarget), signal);
       lease = await this.imagebuilders.acquire(request.version, request.target, () => {
         log.write('stdout', 'Downloading ImageBuilder...\n');
         void this.setStage(job, 'download_imagebuilder');
-      });
+      }, signal);
     } catch (err) {
       if (err instanceof HttpError) throw new BuildError(err.message);
       // The reason is worth telling the requester (a download that failed, a checksum that
@@ -588,10 +570,11 @@ export class BuildQueue {
         lease.key,
         path.join(this.storeDir, `.tmp-${hash}`),
         path.join(this.jobDir(hash), 'files'),
+        signal,
       );
-      const result = await this.assemble(job, log, deadline, lease, ws, profiles, profile);
+      const result = await this.assemble(job, log, signal, lease, ws, profiles, profile);
       // Only what a successful build fetched goes into the shared cache.
-      await this.workspaces.harvest(ws).catch((err) => this.log.warn({ err }, 'could not update the package cache'));
+      await this.workspaces.harvest(ws, signal).catch((err) => this.log.warn({ err }, 'could not update the package cache'));
       return result;
     } finally {
       lease.release();
@@ -620,7 +603,7 @@ export class BuildQueue {
   private async assemble(
     job: Job,
     log: JobLog,
-    deadline: number,
+    signal: AbortSignal,
     lease: ImagebuilderLease,
     ws: Workspace,
     profiles: ProfilesJson,
@@ -629,11 +612,11 @@ export class BuildQueue {
     const { request, hash } = job;
 
     const extras = this.sources.configured
-      ? await this.sources.prepare({ version: request.version, target: request.target, arch: profiles.arch_packages })
+      ? await interruptible(this.sources.prepare({ version: request.version, target: request.target, arch: profiles.arch_packages }, signal), signal)
       : undefined;
-    const notes = await this.imagebuilders.configure(request.version, lease.dir, ws.layer, request.image, extras);
+    const notes = await this.imagebuilders.configure(request.version, lease.dir, ws.layer, request.image, extras, signal);
     for (const note of [...(extras?.notes ?? []), ...notes]) log.write('stdout', `${note}\n`);
-    await this.workspaces.seed(ws, formatFor(request.version) === 'apk' ? 'link' : 'copy');
+    await this.workspaces.seed(ws, formatFor(request.version) === 'apk' ? 'link' : 'copy', signal);
 
     const overlay = path.join(this.jobDir(hash), 'files');
     let hasOverlay = false;
@@ -643,6 +626,7 @@ export class BuildQueue {
         cwd: this.cfg.dataDir,
         env: { PATH: CLEAN_PATH },
         timeoutMs: 120_000,
+        signal,
       }).catch(() => ({ code: 1 }));
       if (copied.code !== 0) throw new BuildError('The uploaded file package is no longer available; upload it again');
       hasOverlay = true;
@@ -656,7 +640,7 @@ export class BuildQueue {
     const selection = [`PROFILE=${request.profile}`, `PACKAGES=${packages.join(' ')}`];
 
     await this.setStage(job, 'validate_manifest');
-    const manifestRun = await this.make(ws, ['manifest', ...selection], log, deadline);
+    const manifestRun = await this.make(ws, ['manifest', ...selection], log, signal);
     if (manifestRun.timedOut) throw new BuildError('The build timed out');
     if (manifestRun.code !== 0) {
       throw await this.failure(
@@ -673,13 +657,13 @@ export class BuildQueue {
     if (request.rootfs_size_mb) imageArgs.push(`ROOTFS_PARTSIZE=${request.rootfs_size_mb}`);
 
     await this.setStage(job, 'building_image');
-    const imageRun = await this.make(ws, imageArgs, log, deadline);
+    const imageRun = await this.make(ws, imageArgs, log, signal);
     if (imageRun.timedOut) throw new BuildError('The build timed out');
     if (imageRun.code !== 0) {
       throw await this.failure(ws, imageRun.stderr, extras !== undefined, 'The image build failed; see the build log');
     }
 
-    await keepPlainFiles(binDir);
+    await keepPlainFiles(binDir, signal);
     let produced: {
       profiles?: Record<string, { images?: ProfileImage[]; titles?: Record<string, string>[] }>;
       target?: string;
@@ -694,6 +678,7 @@ export class BuildQueue {
     const built = produced.profiles?.[request.profile];
     const images: ProfileImage[] = [];
     for (const image of built?.images ?? []) {
+      signal.throwIfAborted();
       if (typeof image.name !== 'string' || path.basename(image.name) !== image.name) continue;
       let size: number;
       try {
@@ -714,9 +699,10 @@ export class BuildQueue {
     }
     if (images.length === 0) throw new BuildError('The build finished but produced no images for this profile');
 
-    const storeBytes = await directorySize(binDir);
+    const storeBytes = await directorySize(binDir, signal);
     const finalDir = path.join(this.storeDir, hash);
     await removeTree(finalDir);
+    signal.throwIfAborted();
     await rename(binDir, finalDir);
 
     return {
@@ -815,11 +801,15 @@ export class BuildQueue {
     }
   }
 
-  private async remove(hash: string): Promise<void> {
+  private async remove(job: Job): Promise<void> {
+    const hash = job.hash;
+    if (this.jobs.get(hash) !== job || this.running.has(hash) || this.removing.has(hash)) return;
     this.jobs.delete(hash);
-    for (const dir of [this.jobDir(hash), path.join(this.storeDir, hash)]) {
+    const task = Promise.all([this.jobDir(hash), path.join(this.storeDir, hash)].map(async (dir) => {
       await removeTree(dir).catch((err) => this.log.error({ err, dir }, 'could not remove an expired build'));
-    }
+    })).then(() => {}).finally(() => this.removing.delete(hash));
+    this.removing.set(hash, task);
+    await task;
   }
 
   /** Expires old jobs, enforces the artifact store budget, and prunes caches. */
@@ -827,7 +817,7 @@ export class BuildQueue {
     const now = Date.now();
     const finished = [...this.jobs.values()].filter((j) => j.state === 'done' || j.state === 'failed');
     for (const job of finished) {
-      if (this.expiresAt(job) <= now) await this.remove(job.hash);
+      if (this.expiresAt(job) <= now) await this.remove(job);
     }
 
     const done = [...this.jobs.values()]
@@ -838,11 +828,11 @@ export class BuildQueue {
     for (const job of done) {
       if (total <= budget) break;
       total -= job.result?.store_bytes ?? 0;
-      await this.remove(job.hash);
+      await this.remove(job);
     }
 
     const referenced = new Set<string>();
-    for (const hash of [...this.pending, ...this.running]) {
+    for (const hash of [...this.pending, ...this.running.keys()]) {
       const id = this.jobs.get(hash)?.request.files_id;
       if (id) referenced.add(id);
     }

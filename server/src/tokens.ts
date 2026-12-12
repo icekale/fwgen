@@ -194,11 +194,13 @@ export class ManagedTokens {
       }));
   }
 
-  private save(): void {
+  private save(next = this.tokens): void {
     mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify({ tokens: this.tokens }, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(tmp, `${JSON.stringify({ tokens: next }, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, this.file);
+    this.tokens = next;
+    this.index();
     this.dirty = false;
   }
 
@@ -228,27 +230,23 @@ export class ManagedTokens {
       created: new Date(now).toISOString(),
       disabled: false,
     };
-    this.tokens.push(entry);
-    this.index();
-    this.save();
+    this.save([...this.tokens, entry]);
     return { token, entry: { ...entry } };
   }
 
   setDisabled(id: string, disabled: boolean): ManagedToken | undefined {
     const entry = this.tokens.find((t) => t.id === id);
     if (!entry) return undefined;
-    entry.disabled = disabled;
-    this.index();
-    this.save();
-    return { ...entry };
+    const changed = { ...entry, disabled };
+    this.save(this.tokens.map((item) => item === entry ? changed : item));
+    return { ...changed };
   }
 
   remove(id: string): ManagedToken | undefined {
     const at = this.tokens.findIndex((t) => t.id === id);
     if (at < 0) return undefined;
-    const [entry] = this.tokens.splice(at, 1);
-    this.index();
-    this.save();
+    const entry = this.tokens[at];
+    this.save(this.tokens.filter((item) => item !== entry));
     return entry;
   }
 
@@ -354,8 +352,11 @@ export class TokenStore {
 
   /** The grant of a presented token, or undefined if it is not valid. */
   lookup(token: string): Grant | undefined {
+    return this.lookupDigest(sha256(token));
+  }
+
+  lookupDigest(given: Buffer): Grant | undefined {
     this.refresh();
-    const given = sha256(token);
     const now = Date.now();
     let match: (Entry & { id?: string }) | undefined;
     // Compare against every token so timing does not reveal which one matched.

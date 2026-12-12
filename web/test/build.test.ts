@@ -121,6 +121,7 @@ describe('builds on GitHub Actions', () => {
     state.overview.value = { ...overviewFixture(), github: { enabled: true } };
     state.form.backend = 'github';
     connect();
+    server.on('GET', API, () => ({ body: { private: true, default_branch: 'main' } }));
     server.on('GET', `${API}/contents/.github/workflows/fwgen-build.yml`, () => ({
       body: { sha: 'abc', content: btoa(String.fromCharCode(...new TextEncoder().encode(workflowYaml()))) },
     }));
@@ -197,6 +198,18 @@ describe('parseLocationHash', () => {
 });
 
 describe('self-hosted build', () => {
+  it('retries on the original backend, even if the form changed during submission', async () => {
+    server.on('POST', '/api/v1/build', sequence([
+      { status: 500, body: { ...done, status: 500, detail: 'failed' } }, { body: done },
+    ]));
+    const first = build.submitBuild({ ...request, defaults: '# private' });
+    state.form.backend = 'asu';
+    await first;
+    await build.retryBuild();
+    expect(server.calls.filter(call => call.method === 'POST').map(call => call.url))
+      .toEqual(['/api/v1/build', '/api/v1/build']);
+  });
+
   it('submits, polls every 2 seconds, follows the log and stops when done', async () => {
     server.on('POST', '/api/v1/build', () => ({ status: 202, body: queued }));
     server.on('GET', `/api/v1/build/${HASH}`, sequence([{ status: 202, body: building }, { status: 200, body: done }]));

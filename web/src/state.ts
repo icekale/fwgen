@@ -48,6 +48,7 @@ import {
   isNetworkOrBroadcast,
   isSsid,
   isWifiKey,
+  sameSubnet,
   splitList,
 } from './validate';
 
@@ -94,11 +95,20 @@ function loadForm(): FormState {
 }
 
 export const form = reactive<FormState>(loadForm());
+export const pendingScript = ref('');
+if (form.customScript) {
+  pendingScript.value = form.customScript;
+  form.customScript = '';
+  const saved = cleanFormFields(form);
+  delete saved.customScript;
+  storageSet(FORM_KEY, JSON.stringify(saved));
+}
 
 watch(
   form,
   () => {
     const copy: Record<string, unknown> = { ...form };
+    delete copy.customScript;
     for (const key of SECRET_FIELDS) delete copy[key];
     storageSet(FORM_KEY, JSON.stringify(copy));
   },
@@ -107,6 +117,10 @@ watch(
 
 /** 清空表单，但保留后端、版本和机型。 */
 export function resetForm(): void {
+  pendingScript.value = '';
+  beforeImport = null;
+  beforePending = '';
+  canUndoImport.value = false;
   const keep = { backend: form.backend, version: form.version, device: form.device };
   Object.assign(form, defaultForm(), keep);
   clearUpload();
@@ -133,6 +147,7 @@ export interface ImportNotice {
 export const imported = ref<ImportNotice | null>(null);
 // 导入前的表单，供「撤销」恢复。只留在内存里。
 let beforeImport: FormState | null = null;
+let beforePending = '';
 export const canUndoImport = ref(false);
 
 function snapshotForm(): FormState {
@@ -150,9 +165,12 @@ export function applyConfig(fields: Partial<FormState> | null, source: ImportNot
     return;
   }
   beforeImport = snapshotForm();
+  beforePending = pendingScript.value;
   canUndoImport.value = true;
 
   const next: Partial<FormState> = { ...fields };
+  pendingScript.value = next.customScript?.trim() ? next.customScript : '';
+  delete next.customScript;
   delete next.backend;
   let versionDropped = '';
   const versions = overview.value?.versions;
@@ -177,12 +195,13 @@ export function applyConfig(fields: Partial<FormState> | null, source: ImportNot
       deviceGone.value = true;
     }
   }
-  imported.value = { source, failed: false, hasScript: !!form.customScript.trim(), versionDropped };
+  imported.value = { source, failed: false, hasScript: !!pendingScript.value, versionDropped };
 }
 
 /** 套用一个预设；可以撤销。 */
 export function applyPreset(preset: Preset): void {
   beforeImport = snapshotForm();
+  beforePending = pendingScript.value;
   canUndoImport.value = true;
   Object.assign(
     form,
@@ -199,14 +218,23 @@ export function applyPreset(preset: Preset): void {
 }
 
 export function undoImport(): void {
-  if (beforeImport) Object.assign(form, beforeImport);
+  if (beforeImport) {
+    Object.assign(form, beforeImport);
+    pendingScript.value = beforePending;
+  }
   beforeImport = null;
+  beforePending = '';
   canUndoImport.value = false;
   imported.value = null;
 }
 
 export function dismissImport(): void {
   imported.value = null;
+}
+
+export function decideScript(accept: boolean): void {
+  if (accept) form.customScript = pendingScript.value;
+  pendingScript.value = '';
 }
 
 /**
@@ -226,6 +254,7 @@ export function consumeShareHash(): boolean {
 export const token = ref(storageGet(TOKEN_KEY) ?? '');
 
 export function setToken(value: string): void {
+  if (token.value !== value.trim()) clearUpload();
   token.value = value.trim();
   storageSet(TOKEN_KEY, token.value || null);
 }
@@ -280,11 +309,14 @@ export const overview = ref<Overview | null>(null);
 export const overviewLoading = ref(false);
 export const overviewError = ref('');
 
+let overviewSeq = 0;
 export async function loadOverview(): Promise<void> {
+  const seq = ++overviewSeq;
   overviewLoading.value = true;
   overviewError.value = '';
   try {
     const data = await fetchOverview(token.value);
+    if (seq !== overviewSeq) return;
     overview.value = data;
     if (!data.versions.includes(form.version)) {
       form.version = data.versions.includes(data.default_version)
@@ -294,9 +326,9 @@ export async function loadOverview(): Promise<void> {
     if (!data.asu && form.backend === 'asu') form.backend = 'self';
     if (!data.github?.enabled && form.backend === 'github') form.backend = 'self';
   } catch (error) {
-    overviewError.value = errorText(error);
+    if (seq === overviewSeq) overviewError.value = errorText(error);
   } finally {
-    overviewLoading.value = false;
+    if (seq === overviewSeq) overviewLoading.value = false;
   }
 }
 
@@ -472,7 +504,13 @@ export interface UploadState {
 
 export const upload = reactive<UploadState>({ name: '', info: null, uploading: false, error: '' });
 
+let uploadGeneration = 0;
+export function currentUpload(): number {
+  return uploadGeneration;
+}
+
 export function clearUpload(): void {
+  uploadGeneration++;
   upload.name = '';
   upload.info = null;
   upload.uploading = false;
@@ -491,7 +529,8 @@ export const targetProfile = computed(() => {
 export const defaultPackages = computed<string[]>(() => {
   if (!profiles.value) return [];
   const all = [...(profiles.value.default_packages ?? []), ...(targetProfile.value?.device_packages ?? [])];
-  return [...new Set(all)].sort();
+  const excluded = new Set(all.filter((name) => name.startsWith('-')).map((name) => name.slice(1)));
+  return [...new Set(all.filter((name) => !name.startsWith('-') && !excluded.has(name)))].sort();
 });
 
 export const availableCatalog = computed(() => {
@@ -582,7 +621,8 @@ export const captchaConfig = computed<CaptchaConfig | null>(() => {
 });
 
 export const filesAvailable = computed(
-  () => isSelf.value && !!overview.value?.server.allow_files && !!overview.value?.server.trusted,
+  () => isSelf.value && !!overview.value?.server.allow_files && !!overview.value?.server.trusted &&
+    overview.value.server.can_upload === true && !overviewLoading.value && !overviewError.value,
 );
 
 // 盐在一次会话里固定，这样输入密码时预览不会每次都变。
@@ -633,15 +673,20 @@ export const fieldErrors = computed<Partial<Record<FieldName, FieldError>>>(() =
 
   if (form.bypass) {
     const gateway = form.gateway.trim();
+    if (!lanIp) errors.lanIp = { key: 'err.bypassLan' };
     if (!gateway) errors.gateway = { key: 'err.gatewayRequired' };
     else if (!isHostIPv4(gateway)) errors.gateway = { key: 'err.ip' };
     else if (gateway === lanIp) errors.gateway = { key: 'err.gatewaySame' };
+    else if (netmaskOk && lanIp && (!sameSubnet(lanIp, gateway, netmask) || isNetworkOrBroadcast(gateway, netmask))) {
+      errors.gateway = { key: 'err.gatewaySubnet' };
+    }
     if (!splitList(form.dns).every(isIPv4)) errors.dns = { key: 'err.dns' };
   }
 
   if (form.pppoeUser || form.pppoePassword) {
     // 密码不保存在浏览器里：回到页面时账号还在、密码没了，这时要说清楚是让人重新填。
-    if (!form.pppoePassword) errors.pppoe = { key: 'err.pppoePasswordMissing' };
+    if (form.bypass) errors.pppoe = { key: 'err.bypassPppoe' };
+    else if (!form.pppoePassword) errors.pppoe = { key: 'err.pppoePasswordMissing' };
     else if (!form.pppoeUser) errors.pppoe = { key: 'err.pppoeBoth' };
     else if (hasControlChars(form.pppoeUser) || hasControlChars(form.pppoePassword)) {
       errors.pppoe = { key: 'err.control' };
@@ -711,13 +756,14 @@ export const defaultsInput = computed<DefaultsInput>(() => {
   if (form.bypass) {
     const gateway = form.gateway.trim();
     const dns = splitList(form.dns);
-    if (isHostIPv4(gateway) && gateway !== lanIp && dns.every(isIPv4)) {
+    if (lanOk && isHostIPv4(gateway) && gateway !== lanIp && sameSubnet(lanIp, gateway, netmask) &&
+        !isNetworkOrBroadcast(gateway, netmask) && dns.every(isIPv4)) {
       input.bypass = { gateway, dns: dns.length ? dns : [gateway], keepDhcp: form.keepDhcp };
     }
   }
 
   if (
-    form.pppoeUser &&
+    !form.bypass && form.pppoeUser &&
     form.pppoePassword &&
     !hasControlChars(form.pppoeUser) &&
     !hasControlChars(form.pppoePassword)
@@ -784,12 +830,16 @@ export function packageCost(name: string): number | undefined {
 export const firmwareEstimate = computed<SizeEstimate | null>(() => {
   const index = sizeIndex.value;
   if (!index || !profiles.value || !targetProfile.value) return null;
-  return estimateFirmware(defaultPackages.value, requestPackages.value, index, officialImageSize(targetProfile.value.images));
+  const baseline = showImageOptions.value
+    ? officialImageSize(targetProfile.value.images, form.imgFilesystems, form.imgBoot)
+    : officialImageSize(targetProfile.value.images);
+  return estimateFirmware(defaultPackages.value, requestPackages.value, index, baseline);
 });
 
 /** 阻止提交的问题（字段校验之外的整体条件也在这里）。 */
 export const blockers = computed<FieldError[]>(() => {
   const list: FieldError[] = [];
+  if (pendingScript.value) list.push({ key: 'config.reviewScript' });
   if (!form.device) list.push({ key: 'err.noDevice' });
   else if (!profiles.value || !pkgIndex.value || !targetProfile.value) list.push({ key: 'err.deviceLoading' });
 
@@ -806,6 +856,7 @@ export const blockers = computed<FieldError[]>(() => {
 
   if (captchaConfig.value && !captchaToken.value) list.push({ key: 'err.captcha' });
   if (upload.uploading) list.push({ key: 'err.uploading' });
+  if (isSelf.value && upload.info && !filesAvailable.value) list.push({ key: 'files.disabledToken' });
   for (const error of Object.values(fieldErrors.value)) {
     if (error) list.push(error);
   }

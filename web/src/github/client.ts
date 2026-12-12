@@ -3,6 +3,7 @@
 // 一次构建 = 用户仓库里构建流程的一次运行。页面生成一个标识，触发运行时带上它；
 // 流程用它给运行命名，并把结果发布成标签为 fwgen-<标识> 的 Release，说明里带着结果数据。
 import { ApiError, isRecord, raw, type RawResponse } from '../http';
+import { t } from '../i18n';
 import type { BuildRequest, BuildResponse, ImagebuilderStatus } from '../types';
 import {
   RUN_NAME_PREFIX,
@@ -240,6 +241,15 @@ export async function githubDispatch(
   if (payload.length > MAX_REQUEST_LENGTH) {
     throw new ApiError(400, `The build request is too long for GitHub (${payload.length} characters)`);
   }
+  const info = await call(target.token, 'GET', repoPath(target));
+  if (info.status !== 200 || !isRecord(info.json)) throw toError(info);
+  const branch = info.json.default_branch;
+  if (info.json.archived || info.json.disabled || typeof branch !== 'string' || !branch) {
+    throw new ApiError(403, t('github.problem.archived'));
+  }
+  if (request.defaults && (info.json.private !== true || (info.json.visibility !== undefined && info.json.visibility !== 'private'))) {
+    throw new ApiError(403, t('github.privateRequired'));
+  }
   try {
     await installWorkflow(target.token, target);
   } catch (error) {
@@ -252,7 +262,7 @@ export async function githubDispatch(
   }
   const id = newBuildId();
   const path = `${repoPath(target)}/actions/workflows/${WORKFLOW_FILE}/dispatches`;
-  const body = { ref: target.branch, inputs: { request_id: id, request: payload } };
+  const body = { ref: branch, inputs: { request_id: id, request: payload } };
   let res = await call(target.token, 'POST', path, body);
   // 流程文件刚放进去时，GitHub 要过几秒才认得它，这期间会回 404 或 422。
   // 其它时候这两个状态是真的出错（仓库没了、Actions 被停用），不必等。

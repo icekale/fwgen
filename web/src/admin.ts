@@ -80,12 +80,15 @@ export const admin = reactive<AdminState>({
 });
 
 let password = sessionGet();
+let sessionGeneration = 0;
+let statsGeneration = 0;
 
 export function hasAdminPassword(): boolean {
   return password !== '';
 }
 
 function forget(): void {
+  sessionGeneration++;
   password = '';
   sessionSet('');
   admin.signedIn = false;
@@ -112,12 +115,14 @@ function explain(error: unknown): string {
 /** 执行一次管理请求；密码不对时退回登录。返回是否成功。 */
 async function run(action: (password: string) => Promise<void>): Promise<boolean> {
   if (admin.busy) return false;
+  const generation = sessionGeneration;
   admin.busy = true;
   admin.error = '';
   try {
     await action(password);
-    return true;
+    return generation === sessionGeneration;
   } catch (error) {
+    if (generation !== sessionGeneration) return false;
     // 密码不对（或者服务器换了密码）：不再留着它。
     if (error instanceof ApiError && error.status === 401) forget();
     admin.error = explain(error);
@@ -128,21 +133,23 @@ async function run(action: (password: string) => Promise<void>): Promise<boolean
 }
 
 async function load(pass: string): Promise<void> {
+  const generation = sessionGeneration;
   const data = await adminListTokens(pass);
+  if (generation !== sessionGeneration) return;
   admin.tokens = data.tokens;
   admin.configured = data.configured;
   admin.tokenRequired = data.token_required;
   admin.allowFiles = data.allow_files;
   admin.signedIn = true;
   // 统计拿不到不影响管理令牌。
-  try {
-    admin.stats = await adminFetchStats(pass);
-  } catch {
-    admin.stats = null;
-  }
+  const request = ++statsGeneration;
+  void adminFetchStats(pass).catch(() => null).then((stats) => {
+    if (generation === sessionGeneration && request === statsGeneration) admin.stats = stats;
+  });
 }
 
 export async function adminSignIn(value: string): Promise<boolean> {
+  if (admin.busy) return false;
   const candidate = value.trim();
   if (!candidate) return false;
   // 密码放在请求头里发出去，里面带不了空格和 ASCII 以外的字符；服务器也不接受这样的密码，
@@ -152,7 +159,9 @@ export async function adminSignIn(value: string): Promise<boolean> {
     return false;
   }
   password = candidate;
+  const generation = ++sessionGeneration;
   const ok = await run(load);
+  if (generation !== sessionGeneration) return false;
   if (ok) sessionSet(candidate);
   else if (!admin.signedIn) password = '';
   return ok;
@@ -173,23 +182,30 @@ export function adminSignOut(): void {
 }
 
 export function adminCreate(spec: NewTokenSpec): Promise<boolean> {
+  const generation = sessionGeneration;
+  const opened = adminOpen.value;
   return run(async (pass) => {
     const made = await adminCreateToken(pass, spec);
-    admin.created = { name: made.entry.name, token: made.token };
+    if (generation !== sessionGeneration) return;
+    if (opened === adminOpen.value) admin.created = { name: made.entry.name, token: made.token };
     admin.tokens = [...admin.tokens, made.entry];
   });
 }
 
 export function adminSetDisabled(id: string, disabled: boolean): Promise<boolean> {
+  const generation = sessionGeneration;
   return run(async (pass) => {
     const entry = await adminSetTokenDisabled(pass, id, disabled);
+    if (generation !== sessionGeneration) return;
     admin.tokens = admin.tokens.map((token) => (token.id === id ? entry : token));
   });
 }
 
 export function adminRemove(id: string): Promise<boolean> {
+  const generation = sessionGeneration;
   return run(async (pass) => {
     await adminDeleteToken(pass, id);
+    if (generation !== sessionGeneration) return;
     admin.tokens = admin.tokens.filter((token) => token.id !== id);
   });
 }

@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.ts';
 import { HttpError } from '../src/errors.ts';
 import { applyImageOptions, packageError, parseManifest, resolvePackages } from '../src/imagebuild.ts';
 import { writeInside } from '../src/jobs.ts';
+import { DiskBudget, interruptible, ResourceError } from '../src/limits.ts';
 import { parseApkDetails, parseOpkgDetails, relationName, toSizeIndex } from '../src/pkgindex.ts';
 import { makeAdb } from './adb.ts';
 import { CLEAN_PATH, run } from '../src/run.ts';
@@ -37,6 +38,38 @@ function rejects(body: unknown, pattern: RegExp) {
     (err: unknown) => err instanceof HttpError && err.status === 400 && pattern.test(err.message),
   );
 }
+
+test('defaults are limited by UTF-8 bytes', () => {
+  const defaults = '中'.repeat(33) + 'a';
+  assert.equal(parseBuildRequest({ ...base, defaults }, limits).defaults, defaults);
+  rejects({ ...base, defaults: defaults + 'b' }, /UTF-8 bytes/);
+});
+
+test('concurrent disk reservations share a budget and recheck free space after eviction', async () => {
+  const disk = new DiskBudget(loadConfig({ FWGEN_DATA_DIR: '/tmp', FWGEN_MIN_FREE_MB: '256' }));
+  let free = 1006;
+  disk.freeMb = async () => free;
+  const first = disk.reserve(500);
+  await assert.rejects(disk.reserve(500), ResourceError);
+  const release = await first;
+  release();
+  release();
+  const next = await disk.reserve(900, undefined, async (enough) => {
+    assert.equal(await enough(), false);
+    free = 1256;
+  });
+  await assert.rejects(disk.reserve(101), ResourceError);
+  next();
+});
+
+test('the job deadline interrupts a wait before make starts', async () => {
+  const monitor = new DiskBudget(loadConfig({ FWGEN_DATA_DIR: '/tmp' })).monitor(10);
+  try {
+    await assert.rejects(interruptible(new Promise(() => {}), monitor.signal), /timed out/);
+  } finally {
+    monitor.close();
+  }
+});
 
 test('parseBuildRequest accepts a minimal request and normalises it', () => {
   const req = parseBuildRequest(
@@ -562,6 +595,13 @@ test('ManagedTokens keeps only hashes, and survives a restart', () => {
     managed.flush();
 
     assert.equal(managed.setDisabled(entry.id, true)?.disabled, true);
+    mkdirSync(`${file}.tmp`);
+    assert.throws(() => managed.setDisabled(entry.id, false));
+    assert.throws(() => managed.create({ name: 'failed', files: false }, new Set()));
+    assert.throws(() => managed.remove(entry.id));
+    assert.equal(managed.list().length, 1);
+    assert.equal(managed.list()[0]?.disabled, true);
+    rmSync(`${file}.tmp`, { recursive: true });
     assert.equal(store.lookup(token), undefined);
     assert.equal(managed.setDisabled('0'.repeat(16), true), undefined);
 

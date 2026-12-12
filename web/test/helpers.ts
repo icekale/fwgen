@@ -105,6 +105,7 @@ export function overviewFixture(patch: Partial<Overview['server']> = {}, asu = t
       max_defaults_length: 20480,
       max_custom_rootfs_size_mb: 2048,
       allow_files: true,
+      can_upload: patch.trusted === true,
       max_files_size_mb: 50,
       token_required: false,
       trusted: false,

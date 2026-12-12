@@ -21,6 +21,9 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { type App, createApp } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
+import { ImagebuilderCache } from '../src/imagebuilder.ts';
+import { checkArchive } from '../src/limits.ts';
+import { Upstream } from '../src/upstream.ts';
 import { makeAdb } from './adb.ts';
 
 const UPSTREAM = 'https://upstream.test';
@@ -176,9 +179,9 @@ async function call(app: App, method: 'GET' | 'POST', url: string, payload?: unk
   return { status: res.statusCode, body, headers: res.headers };
 }
 
-async function waitFor(app: App, hash: string): Promise<Reply> {
+async function waitFor(app: App, hash: string, token?: string): Promise<Reply> {
   for (let i = 0; i < 300; i++) {
-    const res = await call(app, 'GET', `/api/v1/build/${hash}`);
+    const res = await call(app, 'GET', `/api/v1/build/${hash}`, undefined, token);
     if (res.status !== 202) return res;
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -188,7 +191,7 @@ async function waitFor(app: App, hash: string): Promise<Reply> {
 async function build(app: App, extra: object, token?: string): Promise<Reply> {
   const posted = await call(app, 'POST', '/api/v1/build', { ...REQUEST, ...extra }, token);
   if (posted.status !== 202) return posted;
-  return waitFor(app, posted.body.request_hash);
+  return waitFor(app, posted.body.request_hash, token);
 }
 
 async function artifact(app: App, hash: string, name: string): Promise<string> {
@@ -395,6 +398,9 @@ describe('fwgen API', { skip }, () => {
     writeFileSync(path.join(pkg, 'files/etc/shadow'), 'root:x:0:0:99999:7:::\n', { mode: 0o644 });
     const tarball = path.join(fx.dataDir, 'files.tar.gz');
     execFileSync('tar', ['-czf', tarball, '-C', pkg, 'files']);
+    const signal = new AbortController().signal;
+    assert.equal(await checkArchive(tarball, 'tar', 1, 100, signal), false);
+    assert.equal(await checkArchive(tarball, 'tar', 1024 ** 2, 1, signal), false);
 
     const upload = (token?: string, name = 'files.tar.gz', archive = tarball) => {
       const boundary = 'fwgenboundary';
@@ -617,13 +623,47 @@ describe('fwgen limits', { skip }, () => {
     }
   });
 
-  test('builds can require a token', async () => {
+  test('builds can require a token', async (context) => {
     const fx = makeFixture();
     const app = makeApp(fx, { FWGEN_TOKEN_REQUIRED: 'true' });
     await app.init();
     try {
       assert.equal((await call(app, 'POST', '/api/v1/build', REQUEST)).status, 401);
-      assert.equal((await build(app, {}, TOKEN)).status, 200);
+      const result = await build(app, {}, TOKEN);
+      assert.equal(result.status, 200);
+      const hash = result.body.request_hash;
+      const endpoint = `/api/v1/build/${hash}`;
+      const url = `/store/${hash}/${result.body.images[0].name}`;
+      for (const route of [endpoint, `${endpoint}/log`, url]) {
+        assert.equal((await call(app, 'GET', route)).status, 401);
+        assert.equal((await call(app, 'GET', route, undefined, TOKEN)).status, 200);
+      }
+      assert.equal((await call(app, 'POST', `${endpoint}/download-session`)).status, 401);
+      const ticket = await call(app, 'POST', `${endpoint}/download-session`, undefined, TOKEN);
+      assert.equal(ticket.status, 200);
+      const cookie = String(ticket.headers['set-cookie']).split(';')[0]!;
+      const image = await app.server.inject({ url, headers: { cookie, range: 'bytes=0-3' } });
+      assert.equal(image.statusCode, 206);
+      assert.match(String(image.headers['cache-control']), /no-store/);
+      assert.equal((await app.server.inject({ url: url.replace(hash, '0'.repeat(32)), headers: { cookie } })).statusCode, 401);
+      const sessionUrl = `${endpoint}/download-session`;
+      const name = result.body.images[0].name;
+      const shared = await call(app, 'POST', sessionUrl, { name }, TOKEN);
+      assert.match(shared.body.share, /^[a-f0-9]{48}$/);
+      const redeemed = await call(app, 'POST', '/api/v1/download', shared.body);
+      assert.deepEqual(redeemed.body, { hash, name });
+      const headers = { cookie: String(redeemed.headers['set-cookie']).split(';')[0]! };
+      assert.equal((await app.server.inject({ url, method: 'HEAD', headers })).statusCode, 200);
+      assert.equal((await app.server.inject({ url: `/store/${hash}/packages.txt`, headers })).statusCode, 401);
+      assert.equal((await app.server.inject({ url: endpoint, headers })).statusCode, 401);
+      assert.equal((await app.server.inject({ url: sessionUrl, method: 'DELETE', headers: { authorization: `Bearer ${TOKEN}` } })).statusCode, 200);
+      assert.equal((await call(app, 'POST', '/api/v1/download', shared.body)).status, 401);
+      assert.equal((await app.server.inject({ url, headers })).statusCode, 401);
+      const expiring = await call(app, 'POST', sessionUrl, { name }, TOKEN);
+      const later = Date.now() + 301_000;
+      const clock = context.mock.method(Date, 'now', () => later);
+      assert.equal((await call(app, 'POST', '/api/v1/download', expiring.body)).status, 401);
+      clock.mock.restore();
     } finally {
       await app.shutdown();
       rmSync(fx.dataDir, { recursive: true, force: true });
@@ -632,6 +672,67 @@ describe('fwgen limits', { skip }, () => {
 });
 
 describe('fwgen persistence', { skip }, () => {
+  test('cleanup of expired records cannot delete a replacement retry', async () => {
+    const fx = makeFixture();
+    const app = makeApp(fx);
+    await app.init();
+    try {
+      const failed = await Promise.all(['one', 'two'].map((pkg) => build(app, { packages: ['badpkg', pkg] })));
+      const [first, second] = failed.map((result) => app.queue.get(result.body.request_hash)!);
+      assert.equal(first!.state, 'failed');
+      assert.equal(second!.state, 'failed');
+      first!.finished_at = second!.finished_at = new Date(0).toISOString();
+      const cleaning = app.queue.cleanup();
+      const retry = app.queue.submit(second!.hash, { ...second!.request }, 'test');
+      await cleaning;
+      assert.equal(app.queue.get(second!.hash), retry);
+      assert.equal((await waitFor(app, retry.hash)).status, 500);
+      assert.equal(app.queue.counts().pending, 0);
+    } finally {
+      await app.shutdown();
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('a cancelled waiter does not stop another build or allow pruning its ImageBuilder', async () => {
+    const fx = makeFixture();
+    const cfg = loadConfig({ FWGEN_DATA_DIR: fx.dataDir, FWGEN_UPSTREAM_URL: UPSTREAM, FWGEN_VERIFY_SIGNATURES: 'false' });
+    const upstream = new Upstream(cfg, fx.fetch);
+    const cache = new ImagebuilderCache(cfg, upstream, fx.fetch);
+    const abort = new AbortController();
+    try {
+      await cache.init();
+      let start!: () => void;
+      const gate = new Promise<void>((resolve) => { start = resolve; });
+      const lookup = upstream.imagebuilder.bind(upstream);
+      let queries = 0;
+      upstream.imagebuilder = async (...args) => {
+        queries++;
+        await gate;
+        return lookup(...args);
+      };
+      let joined!: () => void;
+      const both = new Promise<void>((resolve) => { joined = resolve; });
+      let waiters = 0;
+      const waiting = () => { if (++waiters === 2) joined(); };
+      const first = cache.acquire(VERSION, REQUEST.target, waiting, abort.signal);
+      const second = cache.acquire(VERSION, REQUEST.target, waiting);
+      await both;
+      abort.abort();
+      await assert.rejects(first, /abort/i);
+      start();
+      const lease = await second;
+      assert.equal(queries, 1);
+      await cache.prune(async () => false);
+      assert.ok(existsSync(lease.dir));
+      lease.release();
+      await cache.prune(async () => false);
+      assert.ok(!existsSync(lease.dir));
+    } finally {
+      rmSync(fx.dataDir, { recursive: true, force: true });
+    }
+  });
+
   test('finished builds survive a restart and interrupted ones run again', async () => {
     const fx = makeFixture();
     const first = makeApp(fx);
@@ -1134,6 +1235,11 @@ describe('fwgen operations', { skip }, () => {
       assert.equal((await call(app, 'POST', '/api/v1/build', { ...REQUEST, files_id: filesId }, bob)).status, 400);
 
       // Revoke Bob. The file is looked at again within a few seconds.
+      assert.equal((await call(app, 'GET', '/api/v1/overview', undefined, alice)).body.server.can_upload, false);
+      assert.equal((await call(app, 'GET', '/api/v1/overview', undefined, bob)).body.server.can_upload, true);
+      const done = await build(app, {}, bob);
+      const ticket = await call(app, 'POST', `/api/v1/build/${done.body.request_hash}/download-session`, { name: done.body.images[0].name }, bob);
+      assert.equal(ticket.status, 200);
       write([{ name: 'alice', token: alice, builds_per_hour: 5 }]);
       let revoked = false;
       for (let i = 0; i < 80 && !revoked; i++) {
@@ -1141,6 +1247,7 @@ describe('fwgen operations', { skip }, () => {
         revoked = (await post('f', bob)).status === 401;
       }
       assert.ok(revoked, 'the removed token stops working');
+      assert.equal((await call(app, 'POST', '/api/v1/download', ticket.body)).status, 401);
       assert.equal((await post('g', alice)).status, 202, 'the raised limit applies');
 
       // A file that becomes unreadable keeps the tokens that worked before.

@@ -90,6 +90,9 @@ describe('wifi fields', () => {
     expect(isWifiKey('12345678')).toBe(true);
     expect(isWifiKey('x'.repeat(63))).toBe(true);
     expect(isWifiKey('x'.repeat(64))).toBe(false);
+    expect(isWifiKey('中'.repeat(21))).toBe(true);
+    expect(isWifiKey('中'.repeat(21) + 'a')).toBe(false);
+    expect(isWifiKey('中文ab')).toBe(true);
   });
 });
 

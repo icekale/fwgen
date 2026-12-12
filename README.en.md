@@ -28,7 +28,7 @@ The page is available in Chinese and English; the documentation under `docs/` is
 - **Third-party package sources** configured by the site; the example file sets up iStore and Nikki.
 - **Administration page** behind a password: hand out and revoke access tokens, and see build counts,
   failure rate, the most built devices and disk use.
-- **Save and share**: export the settings to a file or a link (no passwords or tokens in either); recent
+- **Save and share**: exports omit password fields and tokens. Review custom scripts for secrets before sharing and confirm them before use. Recent
   builds are remembered in the browser.
 
 ## Three ways to build

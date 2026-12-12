@@ -50,6 +50,22 @@ afterEach(() => {
 });
 
 describe('signing in', () => {
+  it('does not restore the password when statistics arrive after sign-out', async () => {
+    listing();
+    let resolveStats!: (response: Response) => void;
+    const stats = new Promise<Response>((resolve) => { resolveStats = resolve; });
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) =>
+      url.endsWith('/stats') ? stats : original(url, init));
+    expect(await admin.adminSignIn(PASSWORD)).toBe(true);
+    expect(admin.admin.busy).toBe(false);
+    admin.adminSignOut();
+    resolveStats(Response.json({ totals: {}, days: {}, disk: {} }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(session.size).toBe(0);
+    expect(admin.admin.stats).toBeNull();
+  });
+
   it('rejects a wrong password and keeps nothing', async () => {
     listing();
     expect(await admin.adminSignIn('not-the-password')).toBe(false);

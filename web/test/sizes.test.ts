@@ -33,6 +33,23 @@ const index: SizeIndex = {
 };
 
 describe('size estimates', () => {
+  it('counts unknown dependencies once and does not present a partial sum as a total', () => {
+    const partial: SizeIndex = { packages: { app: [10, 'missing'], other: [20, 'missing'] }, provides: {} };
+    const result = estimateFirmware([], ['app', 'other', 'unknown'], partial, 15 * MB);
+    expect(result.missing).toBe(2);
+    expect(result.estimatedBytes).toBeUndefined();
+    expect(addedBytes('app', new Set(), partial)).toBeUndefined();
+  });
+
+  it('matches the selected filesystem and boot mode', () => {
+    const images = [
+      { name: 'one.img.gz', type: 'combined-efi', filesystem: 'squashfs', size: 12 },
+      { name: 'two.img.gz', type: 'combined', filesystem: 'ext4', size: 24 },
+    ];
+    expect(officialImageSize(images, ['ext4'], ['bios'])).toBe(24);
+    expect(officialImageSize(images, ['ext4'], ['efi'])).toBeUndefined();
+  });
+
   it('follows dependencies, and a virtual name to the provider already installed', () => {
     expect([...closure(['luci-app-ttyd'], index)].sort()).toEqual(['libopenssl3', 'luci-app-ttyd', 'luci-base', 'rpcd', 'ttyd']);
     const withLegacy = { ...index, packages: { ...index.packages, x: [1, 'libopenssl'] as [number, string] } };

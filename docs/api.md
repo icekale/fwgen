@@ -20,6 +20,7 @@
     "max_defaults_length": 20480,
     "max_custom_rootfs_size_mb": 2048,
     "allow_files": true,
+    "can_upload": false,
     "max_files_size_mb": 50,
     "token_required": false,
     "trusted": false,
@@ -40,7 +41,8 @@
 
 - `server.trusted`：本次请求携带的令牌是否有效。
 - `server.allow_files`：服务器是否启用了自定义文件包；即使为 `true`，也只有受信请求可以上传。
-- `server.token_required`：为 `true` 时，没有令牌不能提交构建。
+- `server.can_upload`：本次请求是否同时满足服务器已开启文件包、令牌有效且具有文件权限。
+- `server.token_required`：为 `true` 时，提交构建、查询状态、读取日志和直接下载均需有效令牌；下载也可以使用下面的临时授权。
 - `asu`：未配置官方 ASU 时为 `null`，前端应隐藏后端切换。
 - `github`：**[扩展]** 是否提供「用自己的 GitHub Actions 构建」，关闭时为 `null`。这种构建完全在浏览器和 GitHub 之间进行，
   不经过本文档里的构建接口。
@@ -142,7 +144,7 @@
 
 - `packages`：要追加的包；以 `-` 开头表示从默认包中去除。包名须匹配 `^-?[A-Za-z0-9][A-Za-z0-9._+-]*$`。
 - `diff_packages`：`true` 时 `packages` 是完整清单，默认包里没列出的都会被去除。
-- `defaults`：首次启动时执行的 shell 脚本，写入 `/etc/uci-defaults/99-fwgen-defaults`，长度上限见 overview。
+- `defaults`：首次启动时执行的 shell 脚本，写入 `/etc/uci-defaults/99-fwgen-defaults`，上限为 `server.max_defaults_length` 个 UTF-8 字节。
 - `rootfs_size_mb`：根分区大小（MB），上限见 overview。
 - **[扩展]** `image`：限制产出的镜像种类，三项都可省略（省略表示用服务器默认值）。
   - `filesystems`：`squashfs`、`ext4`、`targz`
@@ -233,7 +235,16 @@
 
 ## GET /store/{bin_dir}/{name}
 
-下载构建产物，支持 `Range`。
+下载构建产物，支持 `Range`，响应为 `private, no-store`。私有站点可直接发送 `Authorization: Bearer <token>`，不要把令牌放在 URL 中。
+
+### 临时下载授权（仅私有站点）
+
+- `POST /api/v1/build/{hash}/download-session`：携带有效令牌，不传请求体时为已完成构建签发浏览器下载 Cookie（`HttpOnly; SameSite=Strict`，仅限 `/store/{hash}/`，HTTPS 下加 `Secure`）。
+- 同一接口传 JSON `{ "name": "镜像文件名" }` 则返回 `{ "share": "…" }`，仅可下载此镜像。分享地址为 `#/download/{share}`，片段不会随网页请求发送。
+- `POST /api/v1/download`：传 `{ "share": "…" }` 换取下载 Cookie 和 `{ "hash", "name" }`。无需站点令牌，不能据此读取状态或日志。
+- `DELETE /api/v1/build/{hash}/download-session`：携带签发时的令牌，撤销该令牌对此构建签发的全部链接和下载 Cookie。
+
+授权自签发起最长 5 分钟，兑换不续期。请求时复查令牌和构建；服务重启、结果清理或内存中的授权被淘汰也会使授权失效。撤销不会收回已下载的内容。
 
 ## GET /api/v1/stats　[扩展，仅受信请求]
 

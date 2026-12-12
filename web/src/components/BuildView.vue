@@ -63,6 +63,11 @@ watch(github, (now) => {
     </section>
   </template>
 
+  <section v-else-if="build.phase === 'unauthorized' && build.kind === 'self'" class="card">
+    <p class="alert warn" role="alert">{{ t('build.private') }}</p>
+    <button type="button" class="btn" @click="recheckBuild">{{ t('progress.tryAgain') }}</button>
+    <button type="button" class="btn" @click="leaveBuild">{{ t('progress.back') }}</button>
+  </section>
   <section v-else-if="build.phase === 'unauthorized'" class="card">
     <p class="alert warn" role="alert">
       {{ t(github ? 'progress.githubDenied' : 'progress.githubNeeded') }}

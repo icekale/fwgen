@@ -5,7 +5,7 @@ import { captchaStatus } from '../captcha';
 import { t } from '../i18n';
 import { goTab, nextTab, tabOfBlocker } from '../nav';
 import { explainServer } from '../servermsg';
-import { blockers, buildRequest, canSubmit, captchaConfig, requestPackages } from '../state';
+import { blockers, buildRequest, canSubmit, captchaConfig, form, requestPackages } from '../state';
 import CaptchaBox from './CaptchaBox.vue';
 import SizeEstimate from './SizeEstimate.vue';
 
@@ -69,6 +69,7 @@ async function submit(): Promise<void> {
 <template>
   <section class="card submit">
     <CaptchaBox v-if="captchaConfig" />
+    <p v-if="form.customScript.trim()" class="alert warn">{{ t('config.activeScript') }}</p>
 
     <div v-if="problems.length" role="status">
       <details class="blockers" :open="blockersOpen" @toggle="onToggle">

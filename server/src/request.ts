@@ -123,8 +123,8 @@ export function parseBuildRequest(body: unknown, limits: Limits): BuildRequest {
   if (body.defaults !== undefined && body.defaults !== null && body.defaults !== '') {
     if (typeof body.defaults !== 'string') throw new HttpError(400, 'defaults must be a string');
     const defaults = body.defaults.replace(/\r\n?/g, '\n');
-    if (defaults.length > limits.maxDefaultsLength) {
-      throw new HttpError(400, `defaults is too long (limit ${limits.maxDefaultsLength} characters)`);
+    if (Buffer.byteLength(defaults) > limits.maxDefaultsLength) {
+      throw new HttpError(400, `defaults is too long (limit ${limits.maxDefaultsLength} UTF-8 bytes)`);
     }
     if (defaults.includes('\0')) throw new HttpError(400, 'defaults must be text');
     request.defaults = defaults;

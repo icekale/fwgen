@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { adminOpen, syncAdminFromLocation } from './admin';
+import { redeemDownload } from './api';
 import { build, syncFromLocation } from './build';
 import AdminView from './components/AdminView.vue';
 import BuildView from './components/BuildView.vue';
@@ -40,6 +41,23 @@ import {
 } from './state';
 
 const tokenOpen = ref(false);
+const sharedFile = ref<{ name: string; url: string } | null>(null);
+const shareFailed = ref(false);
+let shareGeneration = 0;
+
+function checkDownload(): void {
+  const generation = ++shareGeneration;
+  sharedFile.value = null;
+  shareFailed.value = false;
+  const share = /^#\/download\/([a-f0-9]{48})$/.exec(location.hash)?.[1];
+  if (!share) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  void redeemDownload(share).then((file) => {
+    if (generation === shareGeneration) sharedFile.value = file;
+  }, () => {
+    if (generation === shareGeneration) shareFailed.value = true;
+  });
+}
 
 // 英文界面优先用站点配置的英文标题，没有配置时退回中文标题。
 const siteTitle = computed(() => {
@@ -83,6 +101,7 @@ async function init(): Promise<void> {
 
 /** 地址栏变化：可能是分享链接，也可能是某个构建的地址。 */
 function onHashChange(): void {
+  checkDownload();
   // 管理页面有自己的地址；在它上面时，不去动构建和分享链接。
   if (syncAdminFromLocation()) return;
   // 服务器信息还没到时先不动，init 会处理当前的地址。
@@ -91,6 +110,7 @@ function onHashChange(): void {
 }
 
 onMounted(() => {
+  checkDownload();
   setLocale(locale.value);
   syncAdminFromLocation();
   window.addEventListener('hashchange', onHashChange);
@@ -133,15 +153,15 @@ watch(imported, (notice) => {
           :aria-label="t('backend.label')"
         >
           <label :class="{ on: form.backend === 'self' }">
-            <input v-model="form.backend" type="radio" name="backend" value="self" />
+            <input v-model="form.backend" :disabled="build.phase === 'submitting'" type="radio" name="backend" value="self" />
             <span>{{ t('backend.self') }}</span>
           </label>
           <label v-if="overview?.asu" :class="{ on: form.backend === 'asu' }">
-            <input v-model="form.backend" type="radio" name="backend" value="asu" />
+            <input v-model="form.backend" :disabled="build.phase === 'submitting'" type="radio" name="backend" value="asu" />
             <span>{{ t('backend.asu') }}</span>
           </label>
           <label v-if="overview?.github?.enabled" :class="{ on: form.backend === 'github' }">
-            <input v-model="form.backend" type="radio" name="backend" value="github" />
+            <input v-model="form.backend" :disabled="build.phase === 'submitting'" type="radio" name="backend" value="github" />
             <span>{{ t('backend.github') }}</span>
           </label>
         </div>
@@ -159,6 +179,11 @@ watch(imported, (notice) => {
   </header>
 
   <main class="page">
+    <p v-if="shareFailed" class="alert danger" role="alert">{{ t('build.downloadFailed') }}</p>
+    <section v-if="sharedFile" class="card">
+      <h2>{{ t('result.download') }}</h2>
+      <a class="image-name" :href="sharedFile.url" download>{{ sharedFile.name }}</a>
+    </section>
     <p v-if="notice" class="alert info notice">{{ notice }}</p>
 
     <AdminView v-if="adminOpen" />

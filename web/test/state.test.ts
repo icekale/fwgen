@@ -92,6 +92,30 @@ describe('loading', () => {
 });
 
 describe('build request', () => {
+  it('applies device exclusions before displaying or removing defaults', async () => {
+    const state = await loadState();
+    await ready(state);
+    await pickX86(state);
+    state.profiles.value = { ...state.profiles.value!, profiles: { generic: {
+      ...state.targetProfile.value!, device_packages: ['-base-files', 'demo', '-demo'],
+    } } };
+    expect(state.defaultPackages.value).toEqual(['dnsmasq-full', 'firewall4', 'kmod-igc']);
+  });
+
+  it('requires a usable local gateway and excludes PPPoE in bypass mode', async () => {
+    const state = await loadState();
+    Object.assign(state.form, { bypass: true, gateway: '192.168.1.1', lanIp: '' });
+    expect(state.fieldErrors.value.lanIp?.key).toBe('err.bypassLan');
+    Object.assign(state.form, { lanIp: '192.168.2.2', netmask: '255.255.255.0', pppoeUser: 'user', pppoePassword: 'pw' });
+    for (const gateway of ['192.168.1.1', '192.168.2.0', '192.168.2.255']) {
+      state.form.gateway = gateway;
+      expect(state.fieldErrors.value.gateway).toBeDefined();
+      expect(state.defaultsInput.value.bypass).toBeUndefined();
+    }
+    expect(state.fieldErrors.value.pppoe?.key).toBe('err.bypassPppoe');
+    expect(state.defaultsInput.value.pppoe).toBeUndefined();
+  });
+
   it('is minimal for an untouched form', async () => {
     const state = await loadState();
     await ready(state);
@@ -307,6 +331,20 @@ describe('official ASU backend', () => {
 });
 
 describe('custom files', () => {
+  it('checks the file grant and invalidates late responses on reset, import or token changes', async () => {
+    server.on('GET', '/api/v1/overview', () => ({ body: overviewFixture({ trusted: true, can_upload: false }) }));
+    const state = await loadState();
+    await ready(state);
+    expect(state.filesAvailable.value).toBe(false);
+    for (const change of [state.resetForm, () => state.applyConfig({}, 'file'), () => state.setToken('another')]) {
+      const started = state.currentUpload();
+      state.upload.uploading = true;
+      change();
+      expect(state.currentUpload()).not.toBe(started);
+      expect(state.upload.uploading).toBe(false);
+    }
+  });
+
   it('attaches files_id only for a trusted request on the self-hosted backend', async () => {
     server.on('GET', '/api/v1/overview', () => ({ body: overviewFixture({ trusted: true }) }));
     const state = await loadState();
@@ -314,6 +352,10 @@ describe('custom files', () => {
     await pickX86(state);
     expect(state.filesAvailable.value).toBe(true);
     state.upload.info = { status: 200, files_id: 'f1', size: 10, entries: 1 };
+    expect(state.buildRequest.value!.files_id).toBe('f1');
+    state.overviewLoading.value = true;
+    expect(state.canSubmit.value).toBe(false);
+    state.overviewLoading.value = false;
     expect(state.buildRequest.value!.files_id).toBe('f1');
     state.upload.uploading = true;
     expect(state.blockers.value.map((b) => b.key)).toContain('err.uploading');
@@ -330,6 +372,34 @@ describe('custom files', () => {
 });
 
 describe('persistence', () => {
+  it('requires explicit script consent even after a preset or dismissal', async () => {
+    const state = await loadState();
+    const { PRESETS } = await import('../src/presets');
+    await ready(state);
+    await pickX86(state);
+    state.applyConfig({ customScript: 'echo imported' }, 'link');
+    state.applyPreset(PRESETS[0]!);
+    state.dismissImport();
+    expect(state.form.customScript).toBe('');
+    expect(state.blockers.value.map((error) => error.key)).toContain('config.reviewScript');
+    expect(state.buildRequest.value?.defaults ?? '').not.toContain('echo imported');
+    state.decideScript(true);
+    expect(state.buildRequest.value?.defaults).toContain('echo imported');
+    await Promise.resolve();
+    expect(storage.get('fwgen.form.v1')).not.toContain('echo imported');
+    expect((await loadState()).form.customScript).toBe('');
+  });
+
+  it('quarantines legacy scripts on reload and allows discarding them', async () => {
+    storage.set('fwgen.form.v1', JSON.stringify({ customScript: 'echo old' }));
+    const state = await loadState();
+    expect(state.pendingScript.value).toBe('echo old');
+    expect(storage.get('fwgen.form.v1')).not.toContain('echo old');
+    state.decideScript(false);
+    expect(state.pendingScript.value).toBe('');
+    expect(state.form.customScript).toBe('');
+  });
+
   it('saves the form without any password', async () => {
     const state = await loadState();
     await ready(state);

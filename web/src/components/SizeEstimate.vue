@@ -22,7 +22,8 @@ const delta = computed(() => {
     <strong v-if="firmwareEstimate.estimatedBytes !== undefined">
       {{ t('size.estimate', { size: formatMb(firmwareEstimate.estimatedBytes) }) }}
     </strong>
-    <span v-if="firmwareEstimate.officialBytes !== undefined">
+    <span v-if="firmwareEstimate.missing" class="field-warn">{{ t('size.incomplete', { count: firmwareEstimate.missing }) }}</span>
+    <span v-else-if="firmwareEstimate.officialBytes !== undefined">
       {{ t('size.official', { size: formatMb(firmwareEstimate.officialBytes), delta }) }}
     </span>
     <span v-else>{{ t('size.deltaOnly', { delta }) }}</span>

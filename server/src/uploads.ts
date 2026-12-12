@@ -6,6 +6,7 @@ import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Config } from './config.ts';
 import { HttpError } from './errors.ts';
+import { checkArchive, DiskBudget, ResourceError } from './limits.ts';
 import { CLEAN_PATH, run } from './run.ts';
 
 const MAX_ENTRIES = 20_000;
@@ -47,8 +48,10 @@ interface Walked {
 export class Uploads {
   private cfg: Config;
   private root: string;
+  private disk: DiskBudget;
 
-  constructor(cfg: Config) {
+  constructor(cfg: Config, disk = new DiskBudget(cfg)) {
+    this.disk = disk;
     this.cfg = cfg;
     this.root = path.join(cfg.dataDir, 'uploads');
   }
@@ -84,15 +87,20 @@ export class Uploads {
     const tmp = path.join(this.root, `.tmp-${randomBytes(8).toString('hex')}`);
     const archive = path.join(tmp, 'archive');
     const unpacked = path.join(tmp, 'unpacked');
-    await mkdir(unpacked, { recursive: true });
+    const release = await this.disk.reserve(this.cfg.maxFilesSizeMb * 11).catch((error) => {
+      if (error instanceof ResourceError) throw new HttpError(503, error.message);
+      throw error;
+    });
+    const { signal, close } = this.disk.monitor(300_000);
     try {
+      await mkdir(unpacked, { recursive: true });
       const hash = createHash('sha256');
       let size = 0;
       stream.on('data', (chunk: Buffer) => {
         size += chunk.length;
         hash.update(chunk);
       });
-      await pipeline(stream, createWriteStream(archive));
+      await pipeline(stream, createWriteStream(archive), { signal });
       if ((stream as Readable & { truncated?: boolean }).truncated) {
         throw new HttpError(413, `File package is larger than ${this.cfg.maxFilesSizeMb} MB`);
       }
@@ -100,6 +108,9 @@ export class Uploads {
       const id = createHash('sha256').update(kind).update(hash.digest()).digest('hex').slice(0, 32);
 
       const maxUnpacked = this.cfg.maxFilesSizeMb * 1024 * 1024 * 10;
+      if (!(await checkArchive(archive, kind, maxUnpacked, MAX_ENTRIES, signal))) {
+        throw new HttpError(400, 'The archive is invalid or exceeds the unpacked size or entry limit');
+      }
       const extract =
         kind === 'zip'
           ? ['unzip', '-q', '-o', archive, '-d', unpacked]
@@ -109,6 +120,7 @@ export class Uploads {
         cwd: tmp,
         env: { PATH: CLEAN_PATH, LC_ALL: 'C' },
         timeoutMs: EXTRACT_TIMEOUT_MS,
+        signal,
       });
       if (result.code !== 0) throw new HttpError(400, 'The archive could not be unpacked');
 
@@ -121,7 +133,8 @@ export class Uploads {
       }
 
       const walked: Walked = { entries: 0, bytes: 0 };
-      await this.normalize(content, '', walked, maxUnpacked);
+      await this.normalize(content, '', walked, maxUnpacked, signal);
+      signal.throwIfAborted();
       if (walked.entries === 0) throw new HttpError(400, 'The archive is empty');
 
       const final = path.join(this.root, id);
@@ -129,15 +142,21 @@ export class Uploads {
       await mkdir(final, { recursive: true });
       await rename(content, path.join(final, 'root'));
       return { files_id: id, size, entries: walked.entries };
+    } catch (error) {
+      if (signal.aborted) throw new HttpError(503, 'Upload stopped: timeout or insufficient disk space');
+      throw error;
     } finally {
+      close();
+      release();
       await rm(tmp, { recursive: true, force: true });
     }
   }
 
   /** Rejects special files, clears setuid bits, and makes well-known script locations executable. */
-  private async normalize(dir: string, rel: string, walked: Walked, maxBytes: number): Promise<void> {
+  private async normalize(dir: string, rel: string, walked: Walked, maxBytes: number, signal: AbortSignal): Promise<void> {
     await chmod(dir, 0o755);
     for (const name of await readdir(dir)) {
+      signal.throwIfAborted();
       const full = path.join(dir, name);
       const relPath = rel === '' ? name : `${rel}/${name}`;
       const info = await lstat(full);
@@ -145,7 +164,7 @@ export class Uploads {
       if (walked.entries > MAX_ENTRIES) throw new HttpError(400, `The archive has more than ${MAX_ENTRIES} entries`);
       if (info.isSymbolicLink()) continue;
       if (info.isDirectory()) {
-        await this.normalize(full, relPath, walked, maxBytes);
+        await this.normalize(full, relPath, walked, maxBytes, signal);
       } else if (info.isFile()) {
         walked.bytes += info.size;
         if (walked.bytes > maxBytes) throw new HttpError(400, 'The archive unpacks to more than the allowed size');

@@ -3,14 +3,11 @@ import { computed, ref } from 'vue';
 import { ApiError, uploadFiles } from '../api';
 import { formatSize } from '../images';
 import { t } from '../i18n';
-import { clearUpload, filesAvailable, overview, token, upload } from '../state';
+import { clearUpload, currentUpload, filesAvailable, overview, token, upload } from '../state';
 
 const input = ref<HTMLInputElement | null>(null);
 const maxMb = computed(() => overview.value?.server.max_files_size_mb ?? 0);
 const serverEnabled = computed(() => !!overview.value?.server.allow_files);
-
-// 每次选择文件都递增，丢弃被后一次选择取代的上传结果。
-let seq = 0;
 
 async function onChange(event: Event): Promise<void> {
   const target = event.target as HTMLInputElement;
@@ -18,8 +15,8 @@ async function onChange(event: Event): Promise<void> {
   target.value = '';
   if (!file) return;
 
-  const current = ++seq;
   clearUpload();
+  const current = currentUpload();
   upload.name = file.name;
 
   if (!/\.(tar\.gz|tgz|zip)$/i.test(file.name)) {
@@ -34,19 +31,18 @@ async function onChange(event: Event): Promise<void> {
   upload.uploading = true;
   try {
     const info = await uploadFiles(file, token.value);
-    if (current !== seq) return;
+    if (current !== currentUpload()) return;
     upload.info = info;
   } catch (error) {
-    if (current !== seq) return;
+    if (current !== currentUpload()) return;
     const detail = error instanceof ApiError ? error.detail : String(error);
     upload.error = t('files.failed', { detail });
   } finally {
-    if (current === seq) upload.uploading = false;
+    if (current === currentUpload()) upload.uploading = false;
   }
 }
 
 function remove(): void {
-  seq++;
   clearUpload();
 }
 </script>

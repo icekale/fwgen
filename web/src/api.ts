@@ -189,6 +189,38 @@ export function imageUrl(backend: Backend, binDir: string, name: string): string
   return `${backendBase(backend)}/store/${seg(binDir)}/${encodeURIComponent(name)}`;
 }
 
+export async function authorizeDownload(hash: string, token: string): Promise<void> {
+  const res = await raw(`/api/v1/build/${encodeURIComponent(hash)}/download-session`, {
+    method: 'POST', headers: authHeaders(token), cache: 'no-store',
+  });
+  if (res.status !== 200) throw toApiError(res);
+}
+
+export async function shareDownload(hash: string, name: string, token: string): Promise<string> {
+  const res = await raw(`/api/v1/build/${encodeURIComponent(hash)}/download-session`, {
+    method: 'POST', headers: { ...authHeaders(token), 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+  });
+  if (res.status !== 200 || !isRecord(res.json) || typeof res.json.share !== 'string') throw toApiError(res);
+  return `${location.origin}${location.pathname}#/download/${res.json.share}`;
+}
+
+export async function revokeDownloads(hash: string, token: string): Promise<void> {
+  const res = await raw(`/api/v1/build/${encodeURIComponent(hash)}/download-session`, {
+    method: 'DELETE', headers: authHeaders(token),
+  });
+  if (res.status !== 200) throw toApiError(res);
+}
+
+export async function redeemDownload(share: string): Promise<{ name: string; url: string }> {
+  const res = await raw('/api/v1/download', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ share }),
+  });
+  if (res.status !== 200 || !isRecord(res.json) || typeof res.json.hash !== 'string' || typeof res.json.name !== 'string') {
+    throw toApiError(res);
+  }
+  return { name: res.json.name, url: imageUrl({ kind: 'self', token: '' }, res.json.hash, res.json.name) };
+}
+
 // ---------------------------------------------------------------- 管理页面
 
 async function adminCall(password: string, method: string, path: string, body?: unknown): Promise<Record<string, unknown>> {

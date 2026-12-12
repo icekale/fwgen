@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { access, constants, statfs } from 'node:fs/promises';
@@ -11,6 +11,7 @@ import fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { type Config, SERVER_VERSION } from './config.ts';
 import { HttpError } from './errors.ts';
 import { ImagebuilderCache } from './imagebuilder.ts';
+import { DiskBudget } from './limits.ts';
 import type { PackageDetails } from './pkgindex.ts';
 import { BuildQueue } from './jobs.ts';
 import { BuildQuota, FailureLimiter, clientId } from './ratelimit.ts';
@@ -75,16 +76,17 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
   const server: FastifyInstance = fastify({
     logger,
     trustProxy: cfg.trustProxy.length > 0 ? cfg.trustProxy : false,
-    bodyLimit: 512 * 1024,
+    bodyLimit: Math.max(512 * 1024, cfg.maxDefaultsLength * 6 + 64 * 1024),
   });
 
   const upstream = new Upstream(cfg, fetchImpl);
-  const imagebuilders = new ImagebuilderCache(cfg, upstream, fetchImpl);
-  const uploads = new Uploads(cfg);
-  const sources = new Sources(cfg.dataDir, loadSourcesFile(cfg.sourcesFile), fetchImpl, server.log);
+  const disk = new DiskBudget(cfg);
+  const imagebuilders = new ImagebuilderCache(cfg, upstream, fetchImpl, disk);
+  const uploads = new Uploads(cfg, disk);
+  const sources = new Sources(cfg.dataDir, loadSourcesFile(cfg.sourcesFile), fetchImpl, server.log, disk);
   const workspaces = new Workspaces(cfg);
   imagebuilders.onEvict = (key) => workspaces.purge(key);
-  const queue = new BuildQueue(cfg, upstream, imagebuilders, uploads, sources, workspaces, server.log);
+  const queue = new BuildQueue(cfg, upstream, imagebuilders, uploads, sources, workspaces, server.log, disk);
   let upstreamReviewedAt = 0;
 
   const reviewUpstream = async () => {
@@ -127,12 +129,32 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
     return ((await res.json()) as { success?: unknown }).success === true;
   };
 
+  const downloads = new Map<string, { hash: string; digest: Buffer; expires: number; finished?: string; name?: string }>();
+  const validDownload = (id: string) => {
+    const session = downloads.get(id);
+    if (!session) return;
+    const job = queue.get(session.hash);
+    if (session.expires <= Date.now() || !tokens.lookupDigest(session.digest) ||
+        job?.state !== 'done' || job.finished_at !== session.finished) {
+      downloads.delete(id);
+      return;
+    }
+    return session;
+  };
+  const downloadCookie = (req: FastifyRequest, id: string, hash: string) => {
+    const secure = req.protocol === 'https' ? '; Secure' : '';
+    return `fwgen_download=${id}; Path=/store/${hash}/; Max-Age=300; HttpOnly; SameSite=Strict${secure}`;
+  };
   const authenticate = (req: FastifyRequest): Auth => {
     const header = req.headers.authorization;
     const m = typeof header === 'string' ? /^Bearer\s+(\S+)$/i.exec(header) : null;
     if (!m) return { provided: false, trusted: false };
     const grant = tokens.lookup(m[1]!);
     return { provided: true, trusted: grant !== undefined, grant };
+  };
+
+  const requireReader = (req: FastifyRequest): void => {
+    if (cfg.tokenRequired && !authenticate(req).trusted) throw new HttpError(401, 'A valid access token is required');
   };
 
   server.setErrorHandler((err, req, reply) => {
@@ -188,6 +210,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
 
       api.get('/overview', async (req, reply) => {
         const { versions, defaultVersion } = await upstream.versions();
+        const auth = authenticate(req);
         reply.header('cache-control', 'no-store');
         return {
           site: { title: cfg.siteTitle, title_en: cfg.siteTitleEn, notice: cfg.siteNotice },
@@ -200,7 +223,8 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
             allow_files: cfg.allowFiles,
             max_files_size_mb: cfg.maxFilesSizeMb,
             token_required: cfg.tokenRequired,
-            trusted: authenticate(req).trusted,
+            trusted: auth.trusted,
+            can_upload: cfg.allowFiles && auth.grant?.files === true,
             result_ttl_hours: cfg.resultTtlHours,
             captcha: cfg.turnstile ? { provider: 'turnstile', site_key: cfg.turnstile.siteKey } : null,
             sandbox: workspaces.sandboxed,
@@ -351,6 +375,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
 
       api.get<{ Params: { hash: string } }>('/build/:hash', async (req, reply) => {
         reply.header('cache-control', 'no-store');
+        requireReader(req);
         const job = HASH_RE.test(req.params.hash) ? queue.get(req.params.hash) : undefined;
         if (!job) throw new HttpError(404, 'Could not find the requested build; it may have expired');
         const body = await queue.describe(job);
@@ -365,6 +390,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
         '/build/:hash/log',
         async (req, reply) => {
           reply.header('cache-control', 'no-store');
+          requireReader(req);
           const job = HASH_RE.test(req.params.hash) ? queue.get(req.params.hash) : undefined;
           if (!job) throw new HttpError(404, 'Could not find the requested build; it may have expired');
           const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
@@ -372,6 +398,46 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
           return { status: 200, ...(await queue.readLog(job, offset)) };
         },
       );
+
+      api.post<{ Params: { hash: string }; Body: { name?: string } }>('/build/:hash/download-session', async (req, reply) => {
+        reply.header('cache-control', 'no-store');
+        if (!cfg.tokenRequired) throw new HttpError(404, 'Not found');
+        requireReader(req);
+        const { hash } = req.params;
+        const job = HASH_RE.test(hash) ? queue.get(hash) : undefined;
+        if (job?.state !== 'done') throw new HttpError(404, 'No such build');
+        const name = req.body?.name;
+        if (name !== undefined && (!name || !job.result?.images.some((image) => image.name === name))) {
+          throw new HttpError(404, 'No such image');
+        }
+        const id = randomBytes(24).toString('hex');
+        const digest = sha256(req.headers.authorization!.replace(/^Bearer\s+/i, ''));
+        if (downloads.size >= 4096) downloads.delete(downloads.keys().next().value!);
+        downloads.set(id, { hash, digest, expires: Date.now() + 300_000, finished: job.finished_at, name });
+        if (name) return { share: id };
+        reply.header('set-cookie', downloadCookie(req, id, hash));
+        return { status: 200 };
+      });
+
+      api.post<{ Body: { share?: string } }>('/download', async (req, reply) => {
+        reply.header('cache-control', 'no-store');
+        const id = req.body?.share;
+        const session = id && validDownload(id);
+        if (!id || !session || !session.name) throw new HttpError(401, 'Invalid or expired download link');
+        reply.header('set-cookie', downloadCookie(req, id, session.hash));
+        return { hash: session.hash, name: session.name };
+      });
+
+      api.delete<{ Params: { hash: string } }>('/build/:hash/download-session', async (req, reply) => {
+        reply.header('cache-control', 'no-store');
+        if (!cfg.tokenRequired) throw new HttpError(404, 'Not found');
+        requireReader(req);
+        const digest = sha256(req.headers.authorization!.replace(/^Bearer\s+/i, ''));
+        for (const [id, session] of downloads) {
+          if (session.hash === req.params.hash && session.digest.equals(digest)) downloads.delete(id);
+        }
+        return { status: 200 };
+      });
 
       api.post('/files', async (req, reply) => {
         reply.header('cache-control', 'no-store');
@@ -491,6 +557,17 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
 
   // Build artifacts are always downloads: never rendered, whatever their name.
   void server.register(async (store) => {
+    store.addHook('onRequest', async (req, reply) => {
+      reply.header('cache-control', 'private, no-store');
+      if (!cfg.tokenRequired || authenticate(req).trusted) return;
+      const id = /(?:^|;\s*)fwgen_download=([a-f0-9]{48})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
+      const session = id && validDownload(id);
+      const [hash, name, extra] = (req.params as { '*': string })['*'].split('/');
+      if (!session || hash !== session.hash || !name || extra !== undefined || name === '.' || name === '..' ||
+          /[\\%\0]/.test(name) || (session.name && name !== session.name)) {
+        throw new HttpError(401, 'A valid access token is required');
+      }
+    });
     await store.register(fastifyStatic, {
       root: queue.storeRoot,
       prefix: '/store/',
@@ -499,7 +576,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
       cacheControl: false,
       setHeaders: (res) => {
         res.setHeader('content-disposition', 'attachment');
-        res.setHeader('cache-control', 'private, max-age=3600');
+        res.setHeader('cache-control', 'private, no-store');
       },
     });
     // The plugin picks a content type by file name after setHeaders has run, so the
@@ -594,6 +671,7 @@ export function createApp(cfg: Config, fetchImpl: typeof fetch = fetch, logger =
       void prewarm().catch((err) => server.log.warn({ err }, 'pre-warming failed'));
     },
     async housekeeping() {
+      for (const [id, session] of downloads) if (session.expires <= Date.now()) downloads.delete(id);
       if (Date.now() - upstreamReviewedAt >= UPSTREAM_REVIEW_MS) await reviewUpstream();
       await queue.cleanup();
       await quota.save();

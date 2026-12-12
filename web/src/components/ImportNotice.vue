@@ -2,7 +2,7 @@
 // 导入配置（文件或分享链接）之后的提示。
 import { computed } from 'vue';
 import { t, type MessageKey } from '../i18n';
-import { canUndoImport, dismissImport, imported, undoImport } from '../state';
+import { canUndoImport, decideScript, dismissImport, imported, pendingScript, undoImport } from '../state';
 
 const headline = computed(() => {
   const notice = imported.value;
@@ -24,7 +24,6 @@ const headline = computed(() => {
     <p v-if="imported.versionDropped">
       {{ t('config.versionDropped', { version: imported.versionDropped }) }}
     </p>
-    <p v-if="imported.hasScript" class="import-warning">{{ t('config.importedScript') }}</p>
     <div class="import-actions">
       <button v-if="canUndoImport && !imported.failed" type="button" class="btn small" @click="undoImport">
         {{ t('config.undo') }}
@@ -32,4 +31,10 @@ const headline = computed(() => {
       <button type="button" class="btn small ghost" @click="dismissImport">{{ t('config.dismiss') }}</button>
     </div>
   </div>
+  <section v-if="pendingScript" class="alert warn">
+    <p>{{ t('config.importedScript') }}</p>
+    <pre class="code log" tabindex="0">{{ pendingScript }}</pre>
+    <button type="button" class="btn" @click="decideScript(false)">{{ t('config.discardScript') }}</button>
+    <button type="button" class="btn" @click="decideScript(true)">{{ t('config.acceptScript') }}</button>
+  </section>
 </template>

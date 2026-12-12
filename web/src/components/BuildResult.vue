@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { imageUrl, type Backend } from '../api';
+import { authorizeDownload, imageUrl, revokeDownloads, shareDownload, type Backend } from '../api';
 import { build, leaveBuild } from '../build';
 import { copyText } from '../clipboard';
 import { formatSize, imageHints, sortImages } from '../images';
@@ -31,6 +31,48 @@ const binDir = computed(() => response.value?.bin_dir ?? build.hash);
 
 function href(name: string): string {
   return imageUrl(backend.value, binDir.value, name);
+}
+
+const downloadError = ref(false);
+const privateBuild = computed(() => build.kind === 'self' && overview.value?.server.token_required);
+const shareMessage = ref('');
+const sharing = ref(false);
+async function changeShare(name?: string): Promise<void> {
+  if (sharing.value) return;
+  sharing.value = true;
+  shareMessage.value = '';
+  downloadError.value = false;
+  const hash = build.hash;
+  try {
+    if (name) {
+      const link = await shareDownload(hash, name, token.value);
+      if (hash === build.hash) shareMessage.value = await copyText(link) ? t('result.copied') : link;
+    } else {
+      await revokeDownloads(hash, token.value);
+      shareMessage.value = t('result.revoked');
+    }
+  } catch {
+    downloadError.value = true;
+  } finally {
+    sharing.value = false;
+  }
+}
+async function download(event: MouseEvent, name: string): Promise<void> {
+  if (backend.value.kind !== 'self' || !overview.value?.server.token_required) return;
+  event.preventDefault();
+  const hash = build.hash;
+  const url = href(name);
+  downloadError.value = false;
+  try {
+    await authorizeDownload(hash, token.value);
+    if (build.hash !== hash) return;
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = name;
+    anchor.click();
+  } catch {
+    downloadError.value = true;
+  }
 }
 
 const manifestQuery = ref('');
@@ -102,6 +144,12 @@ const accessUrl = computed(() => (build.summary?.lanIp ? `http://${build.summary
 
   <section class="card">
     <h2>{{ t('result.images') }}</h2>
+    <p v-if="privateBuild" class="hint">
+      {{ t('result.shareHint') }}
+      <button type="button" class="link" :disabled="sharing" @click="changeShare()">{{ t('result.revoke') }}</button>
+    </p>
+    <p v-if="shareMessage" class="alert info" role="status">{{ shareMessage }}</p>
+    <p v-if="downloadError" class="alert danger" role="alert">{{ t('build.downloadFailed') }}</p>
     <p v-if="build.kind === 'github'" class="hint">
       {{ t('github.downloadHint') }}
       <a v-if="response?.log_url" :href="response.log_url" target="_blank" rel="noopener noreferrer">
@@ -112,8 +160,9 @@ const accessUrl = computed(() => (build.summary?.lanIp ? `http://${build.summary
     <ul v-else class="images">
       <li v-for="image in images" :key="image.name" class="image">
         <div class="image-main">
-          <a class="image-name" :href="href(image.name)" download>{{ image.name }}</a>
+          <a class="image-name" :href="href(image.name)" download @click="download($event, image.name)">{{ image.name }}</a>
           <div class="image-tags">
+            <button v-if="privateBuild" type="button" class="link" :disabled="sharing" @click="changeShare(image.name)">{{ t('result.share') }}</button>
             <span v-if="image.type" class="badge">{{ image.type }}</span>
             <span v-if="image.filesystem" class="badge">{{ image.filesystem }}</span>
             <span v-if="image.size !== undefined" class="badge">{{ formatSize(image.size) }}</span>
@@ -127,7 +176,7 @@ const accessUrl = computed(() => (build.summary?.lanIp ? `http://${build.summary
             </button>
           </p>
         </div>
-        <a class="btn primary" :href="href(image.name)" download>{{ t('result.download') }}</a>
+        <a class="btn primary" :href="href(image.name)" download @click="download($event, image.name)">{{ t('result.download') }}</a>
       </li>
     </ul>
   </section>

@@ -11,6 +11,7 @@ export interface Overview {
     max_defaults_length: number;
     max_custom_rootfs_size_mb: number;
     allow_files: boolean;
+    can_upload?: boolean;
     max_files_size_mb: number;
     token_required: boolean;
     trusted: boolean;

@@ -139,7 +139,7 @@ export class Workspaces {
    * @param outDir   host directory that receives the images
    * @param filesDir host directory of files to overlay onto the firmware
    */
-  async create(id: string, pristine: string, cacheKey: string, outDir: string, filesDir: string): Promise<Workspace> {
+  async create(id: string, pristine: string, cacheKey: string, outDir: string, filesDir: string, signal?: AbortSignal): Promise<Workspace> {
     const base = path.join(this.root, id);
     await removeTree(base);
     await mkdir(base, { recursive: true });
@@ -183,12 +183,18 @@ export class Workspaces {
 
     // No sandbox: a full copy, cheap only on filesystems that can share blocks.
     const layer = path.join(base, 'ib');
-    const copied = await run('cp', ['-a', '--reflink=auto', pristine, layer], {
-      cwd: '/',
-      env: { PATH: CLEAN_PATH },
-      timeoutMs: COPY_TIMEOUT_MS,
-    });
-    if (copied.code !== 0) throw new Error('could not copy the ImageBuilder');
+    try {
+      const copied = await run('cp', ['-a', '--reflink=auto', pristine, layer], {
+        cwd: '/',
+        env: { PATH: CLEAN_PATH },
+        timeoutMs: COPY_TIMEOUT_MS,
+        signal,
+      });
+      if (copied.code !== 0) throw new Error('could not copy the ImageBuilder');
+    } catch (error) {
+      await removeTree(base);
+      throw error;
+    }
     return {
       layer,
       outPath: outDir,
@@ -215,7 +221,7 @@ export class Workspaces {
    * package manager follows them (apk does), as copies where it does not (opkg
    * downloads again rather than use a linked file).
    */
-  async seed(ws: Workspace, how: 'link' | 'copy'): Promise<void> {
+  async seed(ws: Workspace, how: 'link' | 'copy', signal?: AbortSignal): Promise<void> {
     const dl = path.join(ws.layer, 'dl');
     await mkdir(dl, { recursive: true });
     let names: string[];
@@ -225,6 +231,7 @@ export class Workspaces {
       return;
     }
     for (const name of names) {
+      signal?.throwIfAborted();
       if (!CACHE_NAME_RE.test(name)) continue;
       if (how === 'link') {
         await symlink(path.posix.join(ws.cachePath, name), path.join(dl, name)).catch(() => {});
@@ -241,7 +248,7 @@ export class Workspaces {
    * before using it, so a bad entry cannot end up in a firmware; it can only
    * make later builds fail, and the cache is emptied when that happens.
    */
-  async harvest(ws: Workspace): Promise<number> {
+  async harvest(ws: Workspace, signal?: AbortSignal): Promise<number> {
     const dl = path.join(ws.layer, 'dl');
     const cache = this.cacheDir(ws.cacheKey);
     await mkdir(cache, { recursive: true });
@@ -255,6 +262,7 @@ export class Workspaces {
       // the build never got as far as downloading
     }
     for (const name of names) {
+      signal?.throwIfAborted();
       if (!CACHE_NAME_RE.test(name)) continue;
       const file = path.join(dl, name);
       const size = await fileSize(file);

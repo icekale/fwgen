@@ -102,6 +102,7 @@ let logOffset = 0;
 let logDone = false;
 // 本次会话里见过这个构建处于排队/构建中：只有这样，它结束时才值得通知。
 let sawPending = false;
+let lastTarget: Backend | null = null;
 
 function stopTimer(): void {
   if (timer !== undefined) {
@@ -326,7 +327,7 @@ async function tick(gen: number, failures: number): Promise<void> {
       return;
     }
     // GitHub 不认这个令牌：重试也没用，要用户重新连接。（访问太频繁是 429，不在此列。）
-    if (build.kind === 'github' && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+    if (build.kind !== 'asu' && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
       build.phase = 'unauthorized';
       return;
     }
@@ -355,12 +356,13 @@ function begin(kind: BackendKind, hash: string, repo: BuildRepo | null = null): 
 }
 
 /** 提交构建。出错（400/401/403/429/529/网络）时留在表单页并记录 submitError。 */
-export async function submitBuild(request: BuildRequest): Promise<void> {
-  const target = currentBackend.value;
+export async function submitBuild(request: BuildRequest, target: Backend = currentBackend.value, summary?: BuildSummary): Promise<void> {
+  if (build.phase === 'submitting') return;
+  lastTarget = target.kind === 'asu' ? { ...target } : { ...target, token: '' };
   const gen = begin(target.kind, '', target.kind === 'github' ? { owner: target.owner, repo: target.repo } : null);
   build.phase = 'submitting';
-  build.lastRequest = request;
-  build.summary = {
+  build.lastRequest = JSON.parse(JSON.stringify(request)) as BuildRequest;
+  build.summary = summary ? { ...summary, at: Date.now() } : {
     lanIp: form.lanIp.trim(),
     passwordSet: !!form.password,
     deviceTitle: form.device?.title ?? '',
@@ -413,6 +415,7 @@ export function resumeBuild(kind: BackendKind, hash: string, repo: BuildRepo | n
   const gen = begin(kind, hash, repo);
   build.phase = 'running';
   build.lastRequest = null;
+  lastTarget = null;
   build.summary = readSummaries()[summaryKey(kind, hash)] ?? null;
   void tick(gen, 0);
 }
@@ -430,6 +433,8 @@ export function leaveBuild(): void {
   stopTimer();
   generation++;
   build.phase = 'idle';
+  lastTarget = null;
+  build.lastRequest = null;
   build.hash = '';
   build.repo = null;
   build.response = null;
@@ -440,7 +445,13 @@ export function leaveBuild(): void {
 
 /** 用上一次的请求体重新提交（仅当本次会话里提交过）。 */
 export async function retryBuild(): Promise<void> {
-  if (build.lastRequest) await submitBuild(build.lastRequest);
+  if (!build.lastRequest || !lastTarget || build.phase !== 'failed') return;
+  const target = lastTarget;
+  if (target.kind === 'github' && (!github.value || !sameRepo(target, github.value))) return leaveBuild();
+  if (target.kind === 'self' && captchaConfig.value) return leaveBuild();
+  const retry = target.kind === 'asu' ? target : target.kind === 'github'
+    ? { ...target, token: github.value!.token } : { ...target, token: token.value };
+  await submitBuild(build.lastRequest, retry, build.summary ?? undefined);
 }
 
 /** 响应地址栏变化（包括浏览器的前进/后退）。 */

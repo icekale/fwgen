@@ -61,9 +61,9 @@ export function isSsid(value: string): boolean {
   return bytes >= 1 && bytes <= 32;
 }
 
-/** WPA2 密码：8 到 63 个字符。 */
 export function isWifiKey(value: string): boolean {
-  return value.length >= 8 && value.length <= 63;
+  const length = new TextEncoder().encode(value).length;
+  return length >= 8 && length <= 63 && !hasControlChars(value);
 }
 
 /** 首次启动脚本里不允许出现的控制字符（换行、回车、NUL 等）。 */

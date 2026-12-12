@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import { scriptLength } from '../defaults';
 import { t } from '../i18n';
-import { fieldErrors, form, fullScript, generatedScript, limits } from '../state';
+import { fieldErrors, form, fullScript, generatedScript, limits, pendingScript } from '../state';
 
 const length = computed(() => scriptLength(fullScript.value));
 </script>
@@ -26,6 +26,7 @@ const length = computed(() => scriptLength(fullScript.value));
       <textarea
         id="custom-script"
         v-model="form.customScript"
+        :disabled="!!pendingScript"
         class="mono"
         rows="5"
         spellcheck="false"

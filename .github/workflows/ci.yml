@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: fwgen-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   web:
     runs-on: ubuntu-24.04
@@ -42,6 +46,9 @@ jobs:
           FWGEN_TEST_SANDBOX: 'off'
 
   image:
+    concurrency:
+      group: fwgen-image-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     # Only what passed the tests gets published.
     needs: [web, server]
@@ -95,5 +102,10 @@ jobs:
           echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag fwgen:ci "$image:latest"
           docker tag fwgen:ci "$image:sha-${GITHUB_SHA::7}"
-          docker push "$image:latest"
           docker push "$image:sha-${GITHUB_SHA::7}"
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            docker push "$image:latest"
+          else
+            echo "main moved; not updating latest"
+          fi
